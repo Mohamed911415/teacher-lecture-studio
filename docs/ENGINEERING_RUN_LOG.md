@@ -160,3 +160,21 @@ Replaces the earlier append-only `runs_log.jsonl` + `scripts/telemetry.py` modul
 - Two-phase CPU (`0.07 CU/hr`) + GPU runtime split
 - Per-part `.MOV` boundary-splitting slicer (unless virtual concat fails Phase 0 test #6)
 - *Deferred to V4.4:* Drive Group `i+1` prefetch overlap (separate `service` instance); `overlay_cuda` on `n8.1.4` only if proven `0` flashes across multi-minute tests.
+
+---
+
+## 7. Phase 0 Verified Empirical Results (`2026-12-31`, `phase0_probe_report.json`)
+
+Executed on the warm Colab `T4` runtime (`n8.1.4`, driver `580.82.07`, `libnvcuvid.so.580.82.07` present) before writing a single line of V4.3 code:
+
+| Phase 0 Check | Result | Proof / Implication |
+|---|---|---|
+| **`A_exact_v421_dual`** (double `scale_cuda(bgr0→yuv420p)`) | **FAIL (`rc=218`)** | Exact error: `cuModuleGetFunction failed -> CUDA_ERROR_NOT_FOUND / Unsupported conversion: semiplanar8 -> bgr0 / rc=-38`. **100% root cause of all `70/70` CUDA fallbacks!** |
+| **`B_single_nv12_dual`** (1-pass `scale_cuda=format=nv12,hwdownload,format=nv12,format=yuv420p`) | **PASS (`1.323s`)** | Dual-input (`hevc_cuvid` + Canon `h264_cuvid` `yuvj420p` with real `-crop`) encodes cleanly to `h264_nvenc`! |
+| `C_tab_cuvid_only` / `D_cam_cuvid_only` / `E_hwaccel_no_cuvid` / `motion_cuda` | **ALL PASS (`0.60–1.01s`)** | Both NVDEC decoders, non-zero `-crop`, and `analyze_tablet_motion` CUDA path work cleanly on `n8.1.4`. |
+| **`part1_tp_split`** (`intro_0_60s` vs `body_60s_end`) | **PROVEN** | **`intro_0_60s: -0.77 dBTP`** (`-14.29 LUFS`) vs `body_60s_end: -1.35 dBTP` (`-14.55 LUFS`). Intro audio mastering now shares `tp=-3.0` + `alimiter=0.68` + `128k` AAC. |
+| **`whisper_load`** (warm cache) | **`8.37s`** (`pipeline: 0.0s`) | Confirms cutting the in-process `WhisperModel` singleton was 100% right. |
+| **`concat_boundary`** (`MVI_0134.MOV` + `MVI_0135.MOV`, `d0=766.08s`) | **PASS (`0.927s`)** | `h264_cuvid -crop` decoded cleanly across FAT32 split (`[763.58s, 768.58s]`), zero stderr, `869.36s` total duration. Safe to default to `virtual_txt`! |
+| **`T4 High-RAM` live rate & `nproc`** | **`2.17 CU/hr` (`8 vCPU / 51.0 GB`)** | **`+64.4%` pricier** than `T4 Standard` (`1.32 CU/hr`). Break-even requires `>39.2%` shorter end-to-end wall time → **locking `T4 Standard (1.32 CU/hr)` as default**, keeping `hw_profile.py` dynamic so High-RAM can still be A/B tested later. |
+| **Ms. Mai Full V4.2.1 Lecture Status** | **ALL 5 PARTS + MERGE DONE** | `english-genius_FULL_LECTURE.mp4` (`106.4m`, `866.6 MB`) verified on Drive; Colab runtime cleanly disconnected (`194.64 / 200 CCU` remaining, `0 CU/hr`). |
+
