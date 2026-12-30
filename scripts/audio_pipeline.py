@@ -10,6 +10,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -71,8 +72,10 @@ def get_video_stream_info(probe: Dict[str, Any]) -> Dict[str, Any]:
                 "r_fps": round(r_fps, 3),
                 "avg_fps": round(avg_fps, 3),
                 "is_vfr": is_vfr,
+                "pix_fmt": str(s.get("pix_fmt", "")).lower(),
+                "color_range": str(s.get("color_range", "")).lower(),
             }
-    return {"width": 0, "height": 0, "r_fps": 0.0, "avg_fps": 0.0, "is_vfr": False}
+    return {"width": 0, "height": 0, "r_fps": 0.0, "avg_fps": 0.0, "is_vfr": False, "pix_fmt": "", "color_range": ""}
 
 
 def extract_mono_wav(src: str | pathlib.Path, dst: pathlib.Path, sr: int = 48000, max_sec: Optional[float] = None, start_sec: float = 0.0) -> None:
@@ -545,7 +548,7 @@ def fused_align_and_broadcast(
     force_denoise: bool = False,
     reverb_rescue: bool = False,
     target_lufs: float = -14.0,
-    tp: float = -2.6,
+    tp: float = -3.0,
     lra: float = 7.0,
     df_workers: Optional[int] = None,
 ) -> Tuple[pathlib.Path, pathlib.Path, Dict[str, Any], Dict[str, Any]]:
@@ -574,7 +577,7 @@ def fused_align_and_broadcast(
         "equalizer=f=3200:t=q:w=1.0:g=2.0,"
         "deesser=i=0.35:m=0.5:f=0.5:s=o,"
         "acompressor=threshold=-20dB:ratio=3.5:attack=15:release=220:makeup=6dB,"
-        "aresample=192000,alimiter=limit=0.72:attack=3:release=40:level=disabled,aresample=48000"
+        "aresample=192000,alimiter=limit=0.68:attack=3:release=40:level=disabled,aresample=48000"
     )
     pre_norm = work_dir / "_pre_norm.wav"
 
@@ -697,7 +700,7 @@ def apply_broadcast_chain(
     in_wav: pathlib.Path,
     out_wav: pathlib.Path,
     target_lufs: float = -14.0,
-    tp: float = -2.6,
+    tp: float = -3.0,
     lra: float = 7.0,
 ) -> Dict[str, Any]:
     """Broadcast Chain:
@@ -806,7 +809,7 @@ def analyze_tablet_motion(
             cy1 = max(cy0 + 2, min(h, int(round((int(crop_cfg["y"]) + int(crop_cfg["h"])) * h / sh))))
     frame_bytes = w * h
 
-    def _run_scan(mode: str) -> List[float]:
+    def _run_scan(mode: str) -> Tuple[List[float], Optional[str]]:
         cmd = ["ffmpeg", "-nostdin"]
         if mode == "cuda":
             cmd.extend(["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"])
@@ -818,31 +821,45 @@ def analyze_tablet_motion(
         cmd.extend(["-i", str(tablet_path), "-vf", vf, "-f", "rawvideo", "-pix_fmt", "gray", "-"])
         out_diffs: List[float] = []
         prev: Optional[np.ndarray] = None
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        assert proc.stdout is not None
+        err_file = tempfile.NamedTemporaryFile(mode="w+b", prefix="mot_err_", suffix=".log", delete=False)
+        err_path = pathlib.Path(err_file.name)
+        err_file.close()
+        err_line: Optional[str] = None
+        with open(err_path, "wb") as ef:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=ef)
+            assert proc.stdout is not None
+            try:
+                while True:
+                    buf = proc.stdout.read(frame_bytes)
+                    if len(buf) < frame_bytes:
+                        break
+                    cur = np.frombuffer(buf, dtype=np.uint8).reshape(h, w)
+                    if mode == "cuda" and has_crop and src_size:
+                        cur = cur[cy0:cy1, cx0:cx1]
+                    cur_i = cur.astype(np.int16)
+                    if prev is not None:
+                        out_diffs.append(float(np.mean(np.abs(cur_i - prev))))
+                    prev = cur_i
+            finally:
+                proc.stdout.close()
+                rc = proc.wait()
         try:
-            while True:
-                buf = proc.stdout.read(frame_bytes)
-                if len(buf) < frame_bytes:
-                    break
-                cur = np.frombuffer(buf, dtype=np.uint8).reshape(h, w)
-                if mode == "cuda" and has_crop and src_size:
-                    cur = cur[cy0:cy1, cx0:cx1]
-                cur_i = cur.astype(np.int16)
-                if prev is not None:
-                    out_diffs.append(float(np.mean(np.abs(cur_i - prev))))
-                prev = cur_i
+            if rc != 0:
+                raw_err = err_path.read_text(encoding="utf-8", errors="replace")
+                bad = [ln.strip() for ln in raw_err.splitlines() if ln.strip() and not ln.startswith(("ffmpeg version", "  built with", "  configuration:", "  lib"))]
+                err_line = (bad[-1] if bad else raw_err.strip())[:240] or f"rc={rc}"
         finally:
-            proc.stdout.close()
-            rc = proc.wait()
-        return out_diffs if (rc == 0 and out_diffs) else []
+            err_path.unlink(missing_ok=True)
+        return (out_diffs if (rc == 0 and out_diffs) else []), err_line
 
-    diffs = _run_scan("cuda")
+    motion_backend = "cuda"
+    diffs, cuda_err = _run_scan("cuda")
     if not diffs:
-        diffs = _run_scan("cpu")
+        motion_backend = "cpu"
+        diffs, _ = _run_scan("cpu")
 
     if not diffs:
-        return {"sample_fps": sample_fps, "motion_bins": [], "frozen_spans": []}
+        return {"sample_fps": sample_fps, "motion_bins": [], "frozen_spans": [], "backend": motion_backend, "cuda_error": cuda_err}
 
     frozen_spans: List[Dict[str, float]] = []
     min_freeze_bins = int(60.0 * sample_fps)
@@ -870,6 +887,8 @@ def analyze_tablet_motion(
         "sample_fps": sample_fps,
         "motion_bins": [round(x, 4) for x in diffs],
         "frozen_spans": frozen_spans,
+        "backend": motion_backend,
+        "cuda_error": cuda_err,
     }
 
 
@@ -1064,7 +1083,7 @@ def splice_pcm_edl(
     and pads Intro/Outro silence."""
     total_samples = 0
     gain_lin = float(10.0 ** (gain_db / 20.0)) if abs(gain_db) > 0.02 else 1.0
-    ceiling = float(10.0 ** (-2.6 / 20.0))  # -2.6 dBTP headroom ceiling for 96k AAC
+    ceiling = float(10.0 ** (-3.0 / 20.0))  # -3.0 dBTP headroom ceiling for 128k AAC
     with sf.SoundFile(str(master_wav_48k), "r") as fin:
         sr = fin.samplerate
         max_len = len(fin)
