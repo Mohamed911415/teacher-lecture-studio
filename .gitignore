@@ -1,0 +1,41 @@
+# Secrets & environment
+.env
+*.env
+.config/
+
+# Proprietary fonts & client media (stored privately on Google Drive)
+assets/fonts/
+*.woff2
+*.woff
+*.ttf
+*.otf
+*.svg
+*.png
+*.jpg
+*.jpeg
+*.webp
+
+# Media & temp render artifacts
+*.mp4
+*.mov
+*.MOV
+*.mkv
+*.webm
+*.wav
+*.m4a
+*.mp3
+*.srt
+*.log
+.teacher_studio_tmp*
+tmp*/
+_wh/
+_df_*/
+out/
+
+# Python cache
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.DS_Store
+Thumbs.db

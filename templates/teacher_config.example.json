@@ -1,0 +1,48 @@
+{
+  "teacher_id": "karim_ahmed_physics",
+  "brand_name": "منصة النور",
+  "teacher_name": "أ. كريم أحمد",
+  "subject": "فيزياء",
+  "grade": "الصف الثالث الثانوي",
+  "logo_path": "",
+  "theme": {
+    "accent": "#38BDF8",
+    "accent2": "#FBBF24",
+    "bg_dark": "#070B14",
+    "bg_mid": "#0D1528",
+    "board_bg": "#090E1A",
+    "frame_style": "brackets"
+  },
+  "tablet_crop": {
+    "enabled": false,
+    "x": 0,
+    "y": 0,
+    "w": 0,
+    "h": 0,
+    "note": "Measure once per teacher iPad/tablet to crop out status bar, clock, battery, AssistiveTouch, and wide toolbars."
+  },
+  "cam_crop": {
+    "enabled": false,
+    "x": 0,
+    "y": 0,
+    "w": 0,
+    "h": 0,
+    "denoise_video": true
+  },
+  "defaults": {
+    "profile": "fast-h264-gpu",
+    "fps": 25,
+    "gop": 250,
+    "audio_bitrate": "96k",
+    "pdf_warm": false,
+    "silence_trim": true,
+    "silence_threshold_db": -36,
+    "min_silence_sec": 1.0,
+    "keep_pad_sec": 0.25,
+    "intro_sec": 3.0,
+    "outro_sec": 4.0,
+    "pinned_law": "",
+    "pinned_law_sub": ""
+  },
+  "outro_cta": "تابع باقي دروس المنهج على المنصة"
+}
