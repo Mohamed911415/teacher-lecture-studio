@@ -46,13 +46,37 @@ from audio_pipeline import (
     split_edl_on_chapters,
 )
 from hw_profile import detect_hw_profile
-from render_overlays import CANVAS_H, CANVAS_W, CHROME_DEFAULT, render_assets, resolve_chrome
+from render_overlays import CANVAS_H, CANVAS_W, CHROME_DEFAULT, get_layout_boxes, render_assets, resolve_chrome
 from transcript_context import (
     analyze_segments_and_write_outputs,
     remap_transcript_segments,
     run_local_whisper,
     write_youtube_chapters,
 )
+
+
+def _short_git_sha() -> str:
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(SCRIPT_DIR.parent), "rev-parse", "--short=7", "HEAD"],
+            capture_output=True, text=True, timeout=5,
+        )
+        return r.stdout.strip()[:7] if r.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def _first_err_line(stderr: str, rc: int) -> str:
+    lines = [
+        ln.strip() for ln in (stderr or "").splitlines()
+        if ln.strip() and not ln.startswith(("ffmpeg version", "  built with", "  configuration:", "  lib"))
+    ]
+    return (lines[0] if lines else f"rc={rc}")[:240]
+
+
+def _parse_audio_br_kbps(val: Any) -> int:
+    m = re.search(r"(\d+)", str(val or ""))
+    return int(m.group(1)) if m else 128
 
 BATCH_SIZE = 1
 
@@ -271,8 +295,8 @@ def _raw_nvdec_crop_and_size(
         raw_left, raw_right = x, max(0, src_w - (x + w))
         raw_top, raw_bot = y, max(0, src_h - (y + h))
 
-    # NVDEC crop string is TOPxBOTTOMxLEFTxRIGHT (even values)
-    crop_str = f"{(raw_top//2)*2}x{(raw_bot//2)*2}x{(raw_left//2)*2}x{(raw_right//2)*2}"
+    # NVDEC crop string is TOPxBOTTOMxLEFTxRIGHT (mod-4 aligned for strict h264/hevc_cuvid safety)
+    crop_str = f"{(raw_top//4)*4}x{(raw_bot//4)*4}x{(raw_left//4)*4}x{(raw_right//4)*4}"
 
     if mode == "fit":
         scale = min(box_w / float(w), box_h / float(h))
@@ -312,30 +336,167 @@ def _detect_tablet_crop(tablet_path: str) -> Dict[str, Any]:
     return {"enabled": (cw < w or ch < h), "x": x0, "y": y0, "w": cw, "h": ch, "src_w": w, "src_h": h}
 
 
-def _concat_cam_parts(cam_paths: List[str], work_dir: pathlib.Path) -> str:
+def _auto_detect_cam_face_crop(
+    cam_path: str,
+    cam_vinfo: Dict[str, Any],
+    cam_dur: float,
+    cam_box: Dict[str, int],
+    existing_crop: Dict[str, Any],
+    disable: bool = False,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Aspect-ratio-agnostic YuNet FaceDetectorYN auto-framing (zero Stage 6 cost!).
+    Supports BOTH current landscape cam_box (AR >= 1.0) AND future vertical/portrait
+    sidebar cam_box (AR < 1.0). Respects explicit manual cam_crop override."""
+    if existing_crop and existing_crop.get("enabled") and not existing_crop.get("auto_face_crop"):
+        return existing_crop, {"mode": "manual", "detections": 0, "edge_clipped": False}
+    if disable or cam_dur <= 1.0 or not cam_vinfo.get("width") or not cam_vinfo.get("height"):
+        return existing_crop, {"mode": "fallback_center", "detections": 0, "edge_clipped": False, "reason": "disabled_or_short"}
+
+    model_candidates = [
+        SCRIPT_DIR.parent / "assets" / "models" / "face_detection_yunet_2023mar.onnx",
+        pathlib.Path("/content/teacher-lecture-studio/assets/models/face_detection_yunet_2023mar.onnx"),
+    ]
+    onnx_path = next((p for p in model_candidates if p.exists() and p.stat().st_size > 100_000), None)
+    if onnx_path is None:
+        return existing_crop, {"mode": "fallback_center", "detections": 0, "edge_clipped": False, "reason": "yunet_missing"}
+
+    try:
+        import cv2  # type: ignore
+        if not hasattr(cv2, "FaceDetectorYN"):
+            return existing_crop, {"mode": "fallback_center", "detections": 0, "edge_clipped": False, "reason": "cv2_no_yunet"}
+    except Exception:
+        return existing_crop, {"mode": "fallback_center", "detections": 0, "edge_clipped": False, "reason": "cv2_missing"}
+
+    rot = int((existing_crop or {}).get("rotate_cw", 0) or 0) % 360
+    src_w, src_h = int(cam_vinfo["width"]), int(cam_vinfo["height"])
+    rw, rh = (src_h, src_w) if rot in (90, 270) else (src_w, src_h)
+    dw = 640
+    dh = max(2, (int(round(rh * (dw / float(rw)))) // 2) * 2)
+    scale_x = rw / float(dw)
+    scale_y = rh / float(dh)
+    rot_f = _rotate_expr({"rotate_cw": rot})
+    in_fmt = ["-f", "concat", "-safe", "0"] if str(cam_path).lower().endswith(".txt") else []
+
+    try:
+        det = cv2.FaceDetectorYN.create(str(onnx_path), "", (dw, dh), 0.70, 0.3, 5)
+    except Exception as exc:
+        return existing_crop, {"mode": "fallback_center", "detections": 0, "edge_clipped": False, "reason": f"yunet_init:{str(exc)[:80]}"}
+
+    boxes: List[Tuple[float, float, float, float]] = []
+    n_samples = 14
+    for i in range(n_samples):
+        frac = 0.05 + (0.90 * i / max(1, n_samples - 1))
+        t_s = cam_dur * frac
+        try:
+            raw = subprocess.check_output(
+                [
+                    "ffmpeg", "-nostdin", *in_fmt, "-ss", f"{t_s:.2f}", "-i", str(cam_path),
+                    "-frames:v", "1", "-vf", f"{rot_f}scale={dw}:{dh}",
+                    "-f", "rawvideo", "-pix_fmt", "bgr24", "-",
+                ],
+                stderr=subprocess.DEVNULL, timeout=15,
+            )
+            if len(raw) != dw * dh * 3:
+                continue
+            img = np.frombuffer(raw, dtype=np.uint8).reshape(dh, dw, 3)
+            _, faces = det.detect(img)
+            if faces is None or len(faces) == 0:
+                continue
+            best = max(faces, key=lambda f: float(f[2]) * float(f[3]))
+            bx, by, bw, bh = float(best[0]) * scale_x, float(best[1]) * scale_y, float(best[2]) * scale_x, float(best[3]) * scale_y
+            if bw > 20 and bh > 20:
+                boxes.append((bx, by, bx + bw, by + bh))
+        except Exception:
+            continue
+
+    if len(boxes) < 3:
+        return existing_crop, {
+            "mode": "fallback_center", "detections": len(boxes), "samples": n_samples,
+            "edge_clipped": False, "reason": "insufficient_detections",
+        }
+
+    arr = np.array(boxes, dtype=np.float32)
+    x0_p10 = float(np.percentile(arr[:, 0], 10))
+    y0_p10 = float(np.percentile(arr[:, 1], 10))
+    x1_p90 = float(np.percentile(arr[:, 2], 90))
+    y1_p90 = float(np.percentile(arr[:, 3], 90))
+    fh = float(np.median(arr[:, 3] - arr[:, 1]))
+    cx = 0.5 * (x0_p10 + x1_p90)
+
+    edge_clipped = bool((y1_p90 + 0.20 * fh > rh) or (y0_p10 - 0.35 * fh < 0))
+    target_ar = float(cam_box["w"]) / float(max(1, cam_box["h"]))
+
+    if target_ar >= 1.0:
+        # Current landscape / 4:3-ish cam box (hijab/headroom + neck/upper shoulders, max 1.8x zoom)
+        top = y0_p10 - 0.55 * fh
+        bot = y1_p90 + 0.65 * fh
+        crop_h = max(int(round(0.55 * rh)), int(round(bot - top)))
+        crop_h = min(rh, crop_h)
+        crop_w = int(round(crop_h * target_ar))
+        if crop_w > rw:
+            crop_w = rw
+            crop_h = min(rh, int(round(crop_w / target_ar)))
+        cy = 0.5 * (top + bot)
+    else:
+        # Future portrait / vertical sidebar cam box (head-to-torso framing, generous lower body margin)
+        top = y0_p10 - 0.65 * fh
+        bot = y1_p90 + 1.80 * fh
+        crop_h = min(rh, max(int(round(0.75 * rh)), int(round(bot - top))))
+        crop_w = min(rw, int(round(crop_h * target_ar)))
+        crop_h = min(rh, int(round(crop_w / target_ar)))
+        cy = top + 0.5 * crop_h
+
+    crop_w = max(4, (crop_w // 4) * 4)
+    crop_h = max(4, (crop_h // 4) * 4)
+    x = int(round(cx - 0.5 * crop_w))
+    y = int(round(cy - 0.5 * crop_h))
+    x = max(0, min(rw - crop_w, x))
+    y = max(0, min(rh - crop_h, y))
+    x = (x // 4) * 4
+    y = (y // 4) * 4
+
+    new_crop = {"enabled": True, "rotate_cw": rot, "x": x, "y": y, "w": crop_w, "h": crop_h, "auto_face_crop": True}
+    meta = {
+        "mode": "auto_face",
+        "target_ar": round(target_ar, 3),
+        "detections": len(boxes),
+        "samples": n_samples,
+        "edge_clipped": edge_clipped,
+        "crop": {"x": x, "y": y, "w": crop_w, "h": crop_h},
+        "src_post_rot": {"w": rw, "h": rh},
+    }
+    return new_crop, meta
+
+
+def _concat_cam_parts(cam_paths: List[str], work_dir: pathlib.Path, force_copy: bool = False) -> Tuple[str, str]:
     if len(cam_paths) == 1:
-        return cam_paths[0]
+        return cam_paths[0], "single"
     list_file = work_dir / "cam_parts_concat.txt"
-    lines = []
-    total_bytes = 0
+    lines: List[str] = []
     for p in cam_paths:
         pp = pathlib.Path(p).resolve()
         if not pp.exists():
             raise FileNotFoundError(f"Camera part missing: {pp}")
-        total_bytes += pp.stat().st_size
-        lines.append(f"file '{pp.as_posix()}'")
-    list_file.write_text("\n".join(lines), encoding="utf-8")
-    free_bytes = shutil.disk_usage(work_dir).free
-    if free_bytes < int(2.2 * total_bytes):
-        print(
-            f"[WARN] Low scratch disk ({free_bytes / 1e9:.1f} GB free vs {total_bytes / 1e9:.1f} GB cam splits) — "
-            "using virtual concat demuxer to avoid duplicating raw .MOVs!"
-        )
-        return str(list_file)
+        esc = pp.as_posix().replace("'", "'\\''")
+        lines.append(f"file '{esc}'")
+        pr = probe_media(pp)
+        dur = 0.0
+        for st in pr.get("streams", []):
+            if st.get("codec_type") == "video" and st.get("duration"):
+                dur = float(st["duration"])
+                break
+        if dur <= 0.0:
+            dur = get_duration(pr)
+        if dur > 0.0:
+            lines.append(f"duration {dur:.6f}")
+    list_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if not force_copy:
+        print(f"[0/7] Virtual concat ({len(cam_paths)} camera parts -> {list_file.name}, 0 bytes copied)...")
+        return str(list_file), "virtual_txt"
     merged = work_dir / "cam_merged.mov"
-    print(f"[0/7] Losslessly stitching {len(cam_paths)} camera parts -> {merged.name}...")
+    print(f"[0/7] Losslessly stitching {len(cam_paths)} camera parts -> {merged.name} (--force-copy-cam-concat)...")
     run_cmd(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(list_file), "-c", "copy", str(merged)])
-    return str(merged)
+    return str(merged), "copy_merged_mov"
 
 
 def _make_static_video_only(
@@ -374,11 +535,11 @@ def _render_intro_video_fullscreen(
     force_denoise: bool,
     reverb_rescue: bool,
     work_dir: pathlib.Path,
-) -> float:
+) -> Tuple[float, Optional[Dict[str, Any]]]:
     """Polished Full-Screen Intro:
       - 1.10x center-crop (removes stray chair/bright doorway edges!) + mild studio grade
       - Sleek Thmanyah Lower-Third Nameplate at 00:02-00:08
-      - SNR-gated audio mastering (-14 LUFS / -2.0 dBTP)."""
+      - SNR-gated audio mastering (-14 LUFS / -3.0 dBTP)."""
     p_info = probe_media(intro_path)
     dur = get_duration(p_info)
     i_dir = work_dir / "_intro"
@@ -423,6 +584,8 @@ def _render_intro_video_fullscreen(
             if res.returncode != 0:
                 run_cmd(["ffmpeg", "-y", "-i", intro_path, "-vf", tv_vf, *codec_args, "-an", str(out_v_mp4)])
 
+    intro_loud_box: Dict[str, Any] = {}
+
     def _master_intro_a() -> None:
         if has_audio_stream(p_info):
             s_w = i_dir / "intro_snr_16k.wav"
@@ -432,9 +595,11 @@ def _render_intro_video_fullscreen(
                 intro_path, i_dir / "intro_dyn.wav",
                 {"drift_corrected": False, "offset_start_sec": 0.0}, "intro", dur, i_snr, i_dir,
                 skip_denoise=skip_denoise, force_denoise=force_denoise, reverb_rescue=reverb_rescue,
+                tp=-3.0,
             )
             gain_db = float(i_info.get("linear_gain_db", 0.0)) if i_info.get("linear_mode") else 0.0
             splice_pcm_edl(i_m, [{"start": 0.0, "end": dur, "mode": "normal", "speed": 1.0}], out_pcm_wav, fade_ms=10.0, gain_db=gain_db)
+            intro_loud_box["loud"] = measure_loudness(out_pcm_wav, target_lufs=-14.0, tp=-3.0, lra=7.0)
         else:
             sf.write(str(out_pcm_wav), np.zeros(int(round(dur * 48000)), dtype=np.float32), 48000, subtype="PCM_16")
 
@@ -444,7 +609,7 @@ def _render_intro_video_fullscreen(
         fv.result()
         fa.result()
 
-    return dur
+    return dur, intro_loud_box.get("loud")
 
 
 def _prepend_wav_with_crossfade(head_wav: pathlib.Path, body_wav: pathlib.Path, out_wav: pathlib.Path, fade_ms: float = 15.0) -> float:
@@ -508,29 +673,34 @@ def _render_segment_cuda_v4(
     codec_args: List[str],
     work_dir: pathlib.Path,
     has_transpose_cuda: bool = True,
-) -> bool:
-    """Hybrid Zero-Flash CUDA compositor (V4.2.1):
-      - NVDEC cuvid -crop + scale_cuda on GPU (avoids FFmpeg 9.1 overlay_cuda surface-pool flash race!)
-      - hwdownload ONLY the compact pre-scaled streams (tab + cam) -> clean YUV420p pad/transpose/overlay/drawbox
+    pdf_warm: bool = False,
+    low_vcpu: bool = False,
+) -> Tuple[bool, Optional[str], bool]:
+    """V4.3 Zero-Flash CUDA + Idea A Opaque Static Plate compositor:
+      - NVDEC cuvid -crop + 1-pass scale_cuda(format=nv12) (fixes n8.1 semiplanar8->bgr0 crash!)
+      - hwdownload compact streams ONLY + TV-range conversion on Canon yuvj420p/pc cam
+      - Idea A: static opaque RGB plate (loop=-1:size=1 decoded ONCE!) + opaque tablet overlay
+        + tiny cam corner-ring RGBA sprite (22.4x fewer alpha-blended px than 1920x1080!)
       - Unified TV-range BT.709 headers matching intro_v.mp4 -> h264_nvenc p2 -bf 2!
-    Returns True on success, False to trigger full CPU fallback."""
+    Returns (ok, first_stderr_line_or_None, used_idea_a)."""
     if not tab_dec or ((not tablet_only) and (not cam_dec)):
-        return False
+        return False, "missing_cuvid_decoder", False
     spd = float(seg.get("speed", 1.0))
     if spd > 1.01:
-        return False
+        return False, "speedup_segment", False
     tab_s = float(seg["start"])
     tab_e = float(seg["end"])
     seg_dur = max(0.04, tab_e - tab_s)
     cam_raw_start = (tab_s - offset_sec) / drift_ratio
     if (not tablet_only) and cam_raw_start < -0.005:
-        return False
+        return False, "cam_pre_start_pad_needed", False
 
     cam_box = assets["cam_box"]
     tab_box = assets["tab_box"]
     prog_rail = assets["progress_rail"]
     tab_bg_hex = "0x" + assets["tab_bg"].lstrip("#")[:6]
-    frame_png = assets["frames"][min(int(seg.get("chapter_idx", 0)), len(assets["frames"]) - 1)]
+    ch_idx = min(int(seg.get("chapter_idx", 0)), len(assets["frames"]) - 1)
+    frame_png = assets["frames"][ch_idx]
 
     tab_crop_str, tab_fw, tab_fh, tab_ox, tab_oy = _raw_nvdec_crop_and_size(
         tab_crop_cfg, tab_vinfo["width"], tab_vinfo["height"], tab_box["w"], tab_box["h"], mode="fit"
@@ -538,23 +708,41 @@ def _render_segment_cuda_v4(
     tab_px = ((tab_box["x"] + tab_ox) // 2) * 2
     tab_py = ((tab_box["y"] + tab_oy) // 2) * 2
 
+    frames_op = assets.get("frames_opaque") or []
+    cam_rings = assets.get("cam_rings") or []
+    tab_r = int(tab_box.get("r", 18))
+    use_idea_a = (
+        (not pdf_warm)
+        and (ch_idx < len(frames_op))
+        and (tab_oy >= tab_r or tab_ox >= tab_r)
+        and (tablet_only or (ch_idx < len(cam_rings) and cam_rings[ch_idx] is not None))
+    )
+
     p_x, p_y, p_w, p_h = int(prog_rail["x"]), int(prog_rail["y"]), max(8, int(prog_rail["w"])), int(prog_rail["h"])
     p_col = "0x" + str(prog_rail.get("color", "#70D8C5")).lstrip("#")[:6]
     prog_expr = f"max(4,min({p_w},{p_w}*(t+{out_t_start:.3f})/{max(1.0, total_video_dur):.3f}))"
 
-    cmd: List[str] = [
-        "ffmpeg", "-y",
+    cmd: List[str] = ["ffmpeg", "-y"]
+    if low_vcpu:
+        cmd.extend(["-filter_threads", "1"])
+    cmd.extend([
         "-init_hw_device", "cuda=gpu:0", "-filter_hw_device", "gpu",
         "-hwaccel", "cuda", "-hwaccel_device", "gpu", "-hwaccel_output_format", "cuda",
         "-c:v", tab_dec, "-crop", tab_crop_str,
         "-ss", f"{tab_s:.3f}", "-t", f"{seg_dur + 0.5:.3f}", "-i", tablet_path,
-    ]
+    ])
     next_idx = 1
-    fc: List[str] = [
-        f"[0:v]setpts=PTS-STARTPTS,scale_cuda={tab_fw}:{tab_fh}:format=bgr0,"
-        f"scale_cuda={tab_fw}:{tab_fh}:format=yuv420p,hwdownload,format=yuv420p,"
-        f"fps={fps},pad={CANVAS_W}:{CANVAS_H}:{tab_px}:{tab_py}:color={tab_bg_hex}[s0]",
-    ]
+    if use_idea_a:
+        fc: List[str] = [
+            f"[0:v]setpts=PTS-STARTPTS,scale_cuda={tab_fw}:{tab_fh}:format=nv12,"
+            f"hwdownload,format=nv12,format=yuv420p,fps={fps}[tab]",
+        ]
+    else:
+        fc = [
+            f"[0:v]setpts=PTS-STARTPTS,scale_cuda={tab_fw}:{tab_fh}:format=nv12,"
+            f"hwdownload,format=nv12,format=yuv420p,"
+            f"fps={fps},pad={CANVAS_W}:{CANVAS_H}:{tab_px}:{tab_py}:color={tab_bg_hex}[s0]",
+        ]
     if not tablet_only and cam_vinfo is not None:
         cam_crop_str, cam_sw, cam_sh, _, _ = _raw_nvdec_crop_and_size(
             cam_crop_cfg, cam_vinfo["width"], cam_vinfo["height"], cam_box["w"], cam_box["h"], mode="fill"
@@ -568,23 +756,42 @@ def _render_segment_cuda_v4(
         ])
         rot_int = int(cam_crop_cfg.get("rotate_cw", 0) or 0) % 360
         cpu_rot = {90: ",transpose=1", 180: ",hflip,vflip", 270: ",transpose=2"}.get(rot_int, "")
+        cam_is_full = (cam_vinfo.get("color_range") == "pc") or (cam_vinfo.get("pix_fmt") == "yuvj420p")
+        range_fix = ",scale=in_range=full:out_range=tv" if cam_is_full else ""
         drift_pts = f"setpts=(PTS-STARTPTS)*{drift_ratio:.7f}" if abs(drift_ratio - 1.0) > 1e-6 else "setpts=PTS-STARTPTS"
         fc.append(
-            f"[{next_idx}:v]{drift_pts},scale_cuda={cam_sw}:{cam_sh}:format=bgr0,"
-            f"scale_cuda={cam_sw}:{cam_sh}:format=yuv420p,hwdownload,format=yuv420p,"
+            f"[{next_idx}:v]{drift_pts},scale_cuda={cam_sw}:{cam_sh}:format=nv12,"
+            f"hwdownload,format=nv12,format=yuv420p{range_fix},"
             f"fps={fps}{cpu_rot}[cam]"
         )
         next_idx += 1
 
-    ov_idx = next_idx
-    cmd.extend(["-i", str(frame_png)])
-    if not tablet_only:
-        fc.append(f"[s0][cam]overlay={cam_box['x']}:{cam_box['y']}:format=yuv420:eof_action=repeat[s1]")
-        cur_v = "s1"
+    if use_idea_a:
+        bg_idx = next_idx
+        cmd.extend(["-i", str(frames_op[ch_idx])])
+        next_idx += 1
+        fc.append(f"[{bg_idx}:v]format=yuv420p,loop=loop=-1:size=1:start=0,setpts=N/{fps}/TB[bg]")
+        fc.append(f"[bg][tab]overlay={tab_px}:{tab_py}:format=yuv420:shortest=1[s0]")
+        if not tablet_only:
+            ring_idx = next_idx
+            cmd.extend(["-i", str(cam_rings[ch_idx])])
+            next_idx += 1
+            fc.append(f"[s0][cam]overlay={cam_box['x']}:{cam_box['y']}:format=yuv420:eof_action=repeat[s1]")
+            fc.append(f"[{ring_idx}:v]format=yuva420p,loop=loop=-1:size=1:start=0,setpts=N/{fps}/TB[cring]")
+            fc.append(f"[s1][cring]overlay={cam_box['x']}:{cam_box['y']}:format=yuv420:shortest=1[s2]")
+        else:
+            fc.append("[s0]null[s2]")
     else:
-        cur_v = "s0"
-    fc.append(f"[{ov_idx}:v]format=yuva420p[ov]")
-    fc.append(f"[{cur_v}][ov]overlay=0:0:format=yuv420:eof_action=repeat[s2]")
+        ov_idx = next_idx
+        cmd.extend(["-i", str(frame_png)])
+        if not tablet_only:
+            fc.append(f"[s0][cam]overlay={cam_box['x']}:{cam_box['y']}:format=yuv420:eof_action=repeat[s1]")
+            cur_v = "s1"
+        else:
+            cur_v = "s0"
+        fc.append(f"[{ov_idx}:v]format=yuva420p,loop=loop=-1:size=1:start=0,setpts=N/{fps}/TB[ov]")
+        fc.append(f"[{cur_v}][ov]overlay=0:0:format=yuv420:shortest=1[s2]")
+
     fc.append(
         f"[s2]drawbox=x={p_x}:y={p_y}:w='{prog_expr}':h={p_h}:color={p_col}@1.0:t=fill,"
         f"setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709,format=yuv420p[vout]"
@@ -594,7 +801,8 @@ def _render_segment_cuda_v4(
     script_file.write_text(";\n".join(fc), encoding="utf-8")
     cmd.extend(["-/filter_complex", str(script_file), "-map", "[vout]", "-t", f"{seg_dur:.3f}", *codec_args, "-an", str(out_mp4)])
     res = run_cmd(cmd, check=False)
-    return (res.returncode == 0) and out_mp4.exists() and out_mp4.stat().st_size > 1024
+    ok = (res.returncode == 0) and out_mp4.exists() and out_mp4.stat().st_size > 1024
+    return ok, (None if ok else _first_err_line(res.stderr, res.returncode)), use_idea_a
 
 
 def _render_segment_cpu_fallback(
@@ -715,6 +923,9 @@ def main() -> None:
     ap.add_argument("--out-dir", default="")
     ap.add_argument("--temp-dir", default="")
     ap.add_argument("--keep-temp", action="store_true")
+    ap.add_argument("--force-copy-cam-concat", action="store_true", help="Copy split Canon .MOVs into cam_merged.mov instead of virtual concat")
+    ap.add_argument("--no-auto-face-crop", action="store_true", help="Disable YuNet face-aware camera auto-framing")
+    ap.add_argument("--ccu-rate", type=float, default=float(os.environ.get("COLAB_CCU_RATE_PER_HR", "0") or 0.0), help="Colab CU/hr rate snapshot for QA history")
     args = ap.parse_args()
 
     if args.scan_folder or args.auto_batch:
@@ -758,7 +969,8 @@ def main() -> None:
     req_profile = args.profile or defs.get("profile", "fast-h264-gpu")
     fps = args.fps or int(defs.get("fps", 25))
     gop = int(defs.get("gop", 250))
-    audio_br = defs.get("audio_bitrate", "96k")
+    audio_br_raw = defs.get("audio_bitrate", "128k")
+    audio_br = f"{max(128, _parse_audio_br_kbps(audio_br_raw))}k"
     pdf_warm = bool(args.pdf_warm or defs.get("pdf_warm", False))
     do_trim = (not args.no_silence_trim) and bool(defs.get("silence_trim", True))
     do_motion = do_trim and (not args.no_motion_aware)
@@ -783,11 +995,14 @@ def main() -> None:
         ts = time.time()
         hw = detect_hw_profile()
         cam_path = ""
+        concat_mode = "none"
         cam_probe = None
         cam_vinfo = None
         cam_dur_full = 0.0
+        cam_crop_cfg: Dict[str, Any] = dict(cfg.get("cam_crop", {}))
+        cam_framing_meta: Dict[str, Any] = {"mode": "tablet_only", "detections": 0, "edge_clipped": False}
         if not tablet_only:
-            cam_path = _concat_cam_parts(args.cam, work)
+            cam_path, concat_mode = _concat_cam_parts(args.cam, work, force_copy=args.force_copy_cam_concat)
             if str(cam_path).lower().endswith(".txt"):
                 cam_probe = probe_media(args.cam[0])
                 cam_vinfo = get_video_stream_info(cam_probe)
@@ -796,7 +1011,14 @@ def main() -> None:
                 cam_probe = probe_media(cam_path)
                 cam_vinfo = get_video_stream_info(cam_probe)
                 cam_dur_full = get_duration(cam_probe)
-            _validate_crop(cfg.get("cam_crop", {}), cam_vinfo, "cam")
+            _validate_crop(cam_crop_cfg, cam_vinfo, "cam")
+            cam_box_cfg, _, _, _, _ = get_layout_boxes(cfg, pdf_warm=pdf_warm)
+            cam_crop_cfg, cam_framing_meta = _auto_detect_cam_face_crop(
+                cam_path, cam_vinfo, cam_dur_full, cam_box_cfg, cam_crop_cfg, disable=args.no_auto_face_crop,
+            )
+            if cam_framing_meta.get("edge_clipped"):
+                print("      [WARN] Teacher face touches raw camera frame edge (cam_edge_clipped=True) — ask teacher to adjust camera angle next shoot!")
+            print(f"      [FACE] cam_framing={cam_framing_meta.get('mode')} detections={cam_framing_meta.get('detections')} clipped={cam_framing_meta.get('edge_clipped')}")
 
         tab_probe = probe_media(args.tablet)
         tab_vinfo = get_video_stream_info(tab_probe)
@@ -869,40 +1091,60 @@ def main() -> None:
         raw_whisper_src_wav = work / "whisper_src_16k.wav"
         raw_intro_dur_est = get_duration(probe_media(args.intro_video)) if use_intro_video else 0.0
 
+        p1_times: Dict[str, float] = {}
+
         def _audio_task():
-            return fused_align_and_broadcast(
-                chosen_src, work / "master_dyn_48k.wav", sync_info, chosen_label, raw_tab_dur, chosen_snr, work,
-                skip_denoise=args.skip_denoise, force_denoise=args.force_denoise, reverb_rescue=args.reverb_rescue,
-                df_workers=hw["df_workers"],
-            )
+            _t = time.time()
+            try:
+                return fused_align_and_broadcast(
+                    chosen_src, work / "master_dyn_48k.wav", sync_info, chosen_label, raw_tab_dur, chosen_snr, work,
+                    skip_denoise=args.skip_denoise, force_denoise=args.force_denoise, reverb_rescue=args.reverb_rescue,
+                    df_workers=hw["df_workers"], tp=-3.0,
+                )
+            finally:
+                p1_times["audio_sec"] = round(time.time() - _t, 2)
 
         def _motion_task():
-            return analyze_tablet_motion(
-                args.tablet, cfg.get("tablet_crop", {}), sample_fps=2.0, max_sec=max_audio_sec,
-                src_size=(tab_vinfo["width"], tab_vinfo["height"]),
-            ) if do_motion else None
+            if not do_motion:
+                return None
+            _t = time.time()
+            try:
+                return analyze_tablet_motion(
+                    args.tablet, cfg.get("tablet_crop", {}), sample_fps=2.0, max_sec=max_audio_sec,
+                    src_size=(tab_vinfo["width"], tab_vinfo["height"]),
+                )
+            finally:
+                p1_times["motion_sec"] = round(time.time() - _t, 2)
 
         def _intro_task():
             if not use_intro_video:
-                return None, None, 0.0
-            i_v = work / "intro_v.mp4"
-            i_a = work / "intro_pcm_48k.wav"
-            i_dur = _render_intro_video_fullscreen(
-                args.intro_video, lt_png, i_v, i_a, cpu_codec_args, fps, out_pix_fmt,
-                args.intro_rotate_cw, args.skip_denoise, args.force_denoise, args.reverb_rescue, work,
-            )
-            return i_v, i_a, i_dur
+                return None, None, 0.0, None
+            _t = time.time()
+            try:
+                i_v = work / "intro_v.mp4"
+                i_a = work / "intro_pcm_48k.wav"
+                i_dur, i_loud = _render_intro_video_fullscreen(
+                    args.intro_video, lt_png, i_v, i_a, cpu_codec_args, fps, out_pix_fmt,
+                    args.intro_rotate_cw, args.skip_denoise, args.force_denoise, args.reverb_rescue, work,
+                )
+                return i_v, i_a, i_dur, i_loud
+            finally:
+                p1_times["intro_sec"] = round(time.time() - _t, 2)
 
         def _whisper_task():
             if not args.transcribe:
                 return None
-            # Extract clean 16k WAV (fast!) and run anti-hallucination Batched GPU Whisper right now!
-            extract_mono_wav(chosen_src, raw_whisper_src_wav, sr=16000, max_sec=(raw_tab_dur + 5.0 if chosen_label == "cam" else raw_tab_dur))
-            prompt_hint = f"{cfg.get('teacher_name','')} {cfg.get('subject','')} {args.lesson_title} noun verb adjective vocabulary expressions prefixes suffixes exercises"
-            return run_local_whisper(
-                raw_whisper_src_wav, work / "_wh", "body", prompt=prompt_hint,
-                compute_type=hw["whisper_compute_type"], batch_size=hw["whisper_batch_size"],
-            )
+            _t = time.time()
+            try:
+                # Extract clean 16k WAV (fast!) and run anti-hallucination Batched GPU Whisper right now!
+                extract_mono_wav(chosen_src, raw_whisper_src_wav, sr=16000, max_sec=(raw_tab_dur + 5.0 if chosen_label == "cam" else raw_tab_dur))
+                prompt_hint = f"{cfg.get('teacher_name','')} {cfg.get('subject','')} {args.lesson_title} noun verb adjective vocabulary expressions prefixes suffixes exercises"
+                return run_local_whisper(
+                    raw_whisper_src_wav, work / "_wh", "body", prompt=prompt_hint,
+                    compute_type=hw["whisper_compute_type"], batch_size=hw["whisper_batch_size"],
+                )
+            finally:
+                p1_times["whisper_sec"] = round(time.time() - _t, 2)
 
         print("[4/7] Phase 1 DAG (SNR-Gated 1-Pass Audio || GOP Motion || Intro+LT || Overlapped GPU Whisper)...")
         with ThreadPoolExecutor(max_workers=4) as ex:
@@ -912,10 +1154,11 @@ def main() -> None:
             f_wh = ex.submit(_whisper_task)
             sil_wav, master_48k, dn_info, audio_info = f_aud.result()
             motion_info = f_mot.result()
-            intro_v_real, intro_a_real, intro_real_dur = f_int.result()
+            intro_v_real, intro_a_real, intro_real_dur, intro_loudness = f_int.result()
             wh_raw = f_wh.result()
         timings["stage4_phase1_dag"] = round(time.time() - ts, 2)
-        print(f"      DFN: {dn_info['engine']} | linear={audio_info['linear_mode']} gain={audio_info.get('linear_gain_db', 0)}dB | Phase1: {timings['stage4_phase1_dag']}s")
+        motion_backend = str((motion_info or {}).get("backend", "disabled" if not do_motion else "unknown"))
+        print(f"      DFN: {dn_info['engine']} | motion={motion_backend} | linear={audio_info['linear_mode']} | p1={p1_times} | Phase1: {timings['stage4_phase1_dag']}s")
 
         # Build EDL + fold linear gain into streaming PCM splice!
         if do_trim:
@@ -1023,7 +1266,7 @@ def main() -> None:
                 "-c:a", "aac", "-b:a", audio_br, "-ac", "1", "-ar", "48000",
                 "-af", "aresample=async=1:first_pts=0", str(final_m4a),
             ])
-            aac_result["loud"] = measure_loudness(final_m4a, target_lufs=-14.0, tp=-2.6, lra=7.0)
+            aac_result["loud"] = measure_loudness(final_m4a, target_lufs=-14.0, tp=-3.0, lra=7.0)
 
         aac_thread = threading.Thread(target=_aac_and_loudness_worker, daemon=True)
         aac_thread.start()
@@ -1046,29 +1289,40 @@ def main() -> None:
             seg_jobs.append((i, seg, seg_mp4, cursor))
             cursor += max(0.04, float(seg["end"]) - float(seg["start"])) / float(seg.get("speed", 1.0))
 
+        cuda_ok_count = 0
         cuda_fallbacks = 0
+        idea_a_used = False
+        cuda_fallback_errors: Dict[str, int] = {}
         fb_lock = threading.Lock()
 
         def _exec_seg(job: Tuple[int, Dict[str, Any], pathlib.Path, float]) -> pathlib.Path:
-            nonlocal cuda_fallbacks
+            nonlocal cuda_ok_count, cuda_fallbacks, idea_a_used
             idx, seg, seg_mp4, start_cur = job
             if use_cuda_pipe:
-                ok = _render_segment_cuda_v4(
+                ok, err_line, used_a = _render_segment_cuda_v4(
                     seg, idx, seg_mp4, args.tablet, cam_path, tab_vinfo, cam_vinfo, tab_dec, cam_dec,
-                    tablet_only, cfg.get("tablet_crop", {}), cfg.get("cam_crop", {}),
+                    tablet_only, cfg.get("tablet_crop", {}), cam_crop_cfg,
                     assets, fps, sync_info["offset_start_sec"], sync_info["drift_ratio"],
                     start_cur, total_video_dur, cpu_codec_args, work,
                     has_transpose_cuda=hw["has_transpose_cuda"],
+                    pdf_warm=pdf_warm,
+                    low_vcpu=(hw["cpu_count"] <= 4),
                 )
                 if ok:
+                    with fb_lock:
+                        cuda_ok_count += 1
+                        if used_a:
+                            idea_a_used = True
                     return seg_mp4
                 with fb_lock:
                     cuda_fallbacks += 1
-                print(f"      [WARN] CUDA fallback -> CPU YUV420p on seg {idx}")
+                    key = (err_line or "unknown")[:160]
+                    cuda_fallback_errors[key] = cuda_fallback_errors.get(key, 0) + 1
+                print(f"      [WARN] CUDA fallback -> CPU YUV420p on seg {idx}: {err_line}")
             with cpu_fb_sem:
                 _render_segment_cpu_fallback(
                     seg, idx, seg_mp4, args.tablet, cam_path,
-                    tablet_only, pdf_warm, cfg.get("tablet_crop", {}), cfg.get("cam_crop", {}),
+                    tablet_only, pdf_warm, cfg.get("tablet_crop", {}), cam_crop_cfg,
                     assets, fps, sync_info["offset_start_sec"], sync_info["drift_ratio"],
                     start_cur, total_video_dur, cpu_codec_args, out_pix_fmt, work,
                 )
@@ -1126,55 +1380,70 @@ def main() -> None:
         ])
         timings["stage7_qa_grid"] = round(time.time() - ts, 2)
 
-        # Automated Flash & Audio Mute-Hole Regression Gates (fast ~1.5s check!)
-        chk_start = min(max(0.0, final_dur - 5.0), intro_sec + 5.0)
-        chk_dur = min(30.0, max(2.0, final_dur - chk_start - 1.0))
+        # Automated 3-Window Flash & Audio Mute-Hole Regression Gates (start, mid, end!)
+        w_starts = sorted({
+            round(min(max(0.0, final_dur - 16.0), intro_sec + 5.0), 2),
+            round(max(0.0, final_dur * 0.50 - 7.5), 2),
+            round(max(0.0, final_dur - 18.0), 2),
+        })
         cam_flashes = 0
-        if (not tablet_only) and chk_dur >= 2.0:
-            try:
-                cb = assets["cam_box"]
-                fraw = subprocess.check_output([
-                    "ffmpeg", "-nostdin", "-ss", f"{chk_start:.2f}", "-t", f"{chk_dur:.2f}", "-i", str(out_mp4),
-                    "-vf", f"crop={cb['w']}:{cb['h']}:{cb['x']}:{cb['y']},scale=192:119,format=gray",
-                    "-f", "rawvideo", "-",
-                ], stderr=subprocess.DEVNULL)
-                fw_c, fh_c = 192, 119
-                nf_c = len(fraw) // (fw_c * fh_c)
-                if nf_c >= 4:
-                    farr = np.frombuffer(fraw[: nf_c * fw_c * fh_c], dtype=np.uint8).reshape(nf_c, fh_c, fw_c).astype(np.int16)
-                    fdiffs = np.mean(np.abs(farr[1:] - farr[:-1]), axis=(1, 2))
-                    for fi in range(len(fdiffs) - 1):
-                        if fdiffs[fi] > 5.0 and fdiffs[fi + 1] > 5.0 and float(np.mean(np.abs(farr[fi + 2] - farr[fi]))) < 3.5:
-                            cam_flashes += 1
-            except Exception:
-                cam_flashes = 0
+        if (not tablet_only) and final_dur >= 4.0:
+            cb = assets["cam_box"]
+            for ws in w_starts:
+                wd = min(15.0, max(2.0, final_dur - ws - 0.5))
+                if wd < 2.0:
+                    continue
+                try:
+                    fraw = subprocess.check_output([
+                        "ffmpeg", "-nostdin", "-ss", f"{ws:.2f}", "-t", f"{wd:.2f}", "-i", str(out_mp4),
+                        "-vf", f"crop={cb['w']}:{cb['h']}:{cb['x']}:{cb['y']},scale=192:119,format=gray",
+                        "-f", "rawvideo", "-",
+                    ], stderr=subprocess.DEVNULL)
+                    fw_c, fh_c = 192, 119
+                    nf_c = len(fraw) // (fw_c * fh_c)
+                    if nf_c >= 4:
+                        farr = np.frombuffer(fraw[: nf_c * fw_c * fh_c], dtype=np.uint8).reshape(nf_c, fh_c, fw_c).astype(np.int16)
+                        fdiffs = np.mean(np.abs(farr[1:] - farr[:-1]), axis=(1, 2))
+                        for fi in range(len(fdiffs) - 1):
+                            if fdiffs[fi] > 5.0 and fdiffs[fi + 1] > 5.0 and float(np.mean(np.abs(farr[fi + 2] - farr[fi]))) < 3.5:
+                                cam_flashes += 1
+                except Exception:
+                    pass
 
         audio_mute_holes = 0
-        aud_dur = min(60.0, max(2.0, final_dur - chk_start - 1.0))
-        if aud_dur >= 3.0:
-            try:
-                araw = subprocess.check_output([
-                    "ffmpeg", "-nostdin", "-ss", f"{chk_start:.2f}", "-t", f"{aud_dur:.2f}", "-i", str(out_mp4),
-                    "-vn", "-f", "f32le", "-ac", "1", "-ar", "48000", "-",
-                ], stderr=subprocess.DEVNULL)
-                ya = np.frombuffer(araw, dtype=np.float32)
-                blk_a = 960  # 20ms
-                nb_a = len(ya) // blk_a
-                if nb_a >= 150:
-                    dba = 20.0 * np.log10(np.sqrt(np.mean(ya[: nb_a * blk_a].reshape(nb_a, blk_a) ** 2, axis=1)) + 1e-12)
-                    run_st = None
-                    for bi in range(nb_a):
-                        if dba[bi] < -65.0 and run_st is None:
-                            run_st = bi
-                        elif dba[bi] >= -65.0 and run_st is not None:
-                            if (bi - run_st) >= 5:  # >= 100ms
-                                pre_hi = float(np.max(dba[max(0, run_st - 50) : run_st])) if run_st > 0 else -90.0
-                                post_hi = float(np.max(dba[bi : min(nb_a, bi + 50)])) if bi < nb_a else -90.0
-                                if pre_hi > -30.0 and post_hi > -30.0:
-                                    audio_mute_holes += 1
-                            run_st = None
-            except Exception:
-                audio_mute_holes = 0
+        aud_starts = sorted({
+            round(min(max(0.0, final_dur - 26.0), intro_sec + 5.0), 2),
+            round(max(0.0, final_dur * 0.50 - 12.5), 2),
+            round(max(0.0, final_dur - 28.0), 2),
+        })
+        if final_dur >= 5.0:
+            for ws in aud_starts:
+                wd = min(25.0, max(3.0, final_dur - ws - 0.5))
+                if wd < 3.0:
+                    continue
+                try:
+                    araw = subprocess.check_output([
+                        "ffmpeg", "-nostdin", "-ss", f"{ws:.2f}", "-t", f"{wd:.2f}", "-i", str(out_mp4),
+                        "-vn", "-f", "f32le", "-ac", "1", "-ar", "48000", "-",
+                    ], stderr=subprocess.DEVNULL)
+                    ya = np.frombuffer(araw, dtype=np.float32)
+                    blk_a = 960  # 20ms
+                    nb_a = len(ya) // blk_a
+                    if nb_a >= 150:
+                        dba = 20.0 * np.log10(np.sqrt(np.mean(ya[: nb_a * blk_a].reshape(nb_a, blk_a) ** 2, axis=1)) + 1e-12)
+                        run_st = None
+                        for bi in range(nb_a):
+                            if dba[bi] < -65.0 and run_st is None:
+                                run_st = bi
+                            elif dba[bi] >= -65.0 and run_st is not None:
+                                if (bi - run_st) >= 5:  # >= 100ms
+                                    pre_hi = float(np.max(dba[max(0, run_st - 50) : run_st])) if run_st > 0 else -90.0
+                                    post_hi = float(np.max(dba[bi : min(nb_a, bi + 50)])) if bi < nb_a else -90.0
+                                    if pre_hi > -30.0 and post_hi > -30.0:
+                                        audio_mute_holes += 1
+                                run_st = None
+                except Exception:
+                    pass
 
         lufs_pass = abs(final_loud["lufs"] - (-14.0)) <= 1.2
         tp_pass = final_loud["tp"] <= -0.8
@@ -1185,30 +1454,51 @@ def main() -> None:
         qa_pass = lufs_pass and tp_pass and sync_pass and freeze_free and flash_free and audio_glitch_free
         tr_info_pub = {k: v for k, v in tr_info.items() if k != "chapters"} if (tr_info and "chapters" in tr_info) else tr_info
 
+        total_segs = len(seg_jobs)
+        ccu_rate = float(args.ccu_rate) if args.ccu_rate > 0 else (1.32 if hw.get("hw_tier") == "t4_std" else (2.17 if hw.get("hw_tier") == "t4_highram" else 0.0))
+        render_sec_total = round(time.time() - t0, 2)
         report = {
-            "version": "V4.2.1",
+            "version": "V4.3",
+            "git_sha": _short_git_sha(),
+            "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "teacher_slug": str(cfg.get("slug") or cfg.get("brand_name") or ""),
             "hw_profile": hw["profile_name"],
+            "hw_tier": hw.get("hw_tier", hw["profile_name"]),
+            "vcpus": hw["cpu_count"],
+            "ccu_rate_per_hr": ccu_rate,
+            "ccu_compute_est": round((render_sec_total / 3600.0) * ccu_rate, 4) if ccu_rate > 0 else 0.0,
             "output": str(out_mp4),
             "profile_requested": req_profile,
             "profile_used": used_profile,
-            "cuda_zero_copy": bool(use_cuda_pipe and tab_dec),
+            "concat_mode": concat_mode,
+            "idea_a_opaque_plate": bool(idea_a_used),
+            "cuda_segments_ok": cuda_ok_count,
+            "cuda_segments_total": total_segs,
             "cuda_fallbacks": cuda_fallbacks,
+            "cuda_fallback_errors": cuda_fallback_errors,
+            "motion_backend": motion_backend,
+            "motion_cuda_error": (motion_info or {}).get("cuda_error"),
+            "cam_framing": cam_framing_meta,
             "cam_flashes": cam_flashes,
             "audio_mute_holes": audio_mute_holes,
+            "qa_windows_sec": {"video_starts": w_starts, "audio_starts": aud_starts},
             "used_design_plate": bool(assets["used_plate"]),
             "intro_video_used": bool(use_intro_video),
             "intro_sec": round(intro_sec, 2),
             "fps": fps,
             "gop": gop,
+            "audio_bitrate": audio_br,
             "duration_sec": round(final_dur, 2),
             "size_mb": round(final_size_mb, 2),
             "avg_bitrate_kbps": round((final_size_mb * 8192) / max(1.0, final_dur), 1),
-            "render_time_sec": round(time.time() - t0, 2),
+            "render_time_sec": render_sec_total,
             "timings_sec": timings,
+            "phase1_breakdown_sec": p1_times,
             "tablet_info": tab_vinfo,
             "audio_source": chosen_label,
             "audio_snr": src_snr,
             "denoise": dn_info,
+            "audio_intro_loudness": intro_loudness,
             "loudness_master_wav": audio_info,
             "loudness_final_mp4": final_loud,
             "sync": sync_info,
@@ -1226,11 +1516,13 @@ def main() -> None:
         }
         (out_mp4.parent / f"{stem}_qa_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         md_lines = [
-            f"# QA Report (V4.2.1 Hybrid Zero-Flash CUDA) — `{out_mp4.name}`",
-            f"- **Result:** {'✅ PASS' if qa_pass else '⚠️ REVIEW NEEDED'} | **CUDA Fallbacks:** `{cuda_fallbacks}` | **Cam Flashes:** `{cam_flashes}` | **Audio Holes:** `{audio_mute_holes}`",
-            f"- **Render Time:** **`{report['render_time_sec']}s`** (`{timings}`)",
+            f"# QA Report (V4.3 Turbo Zero-Flash CUDA) — `{out_mp4.name}`",
+            f"- **Result:** {'✅ PASS' if qa_pass else '⚠️ REVIEW NEEDED'} | **CUDA OK:** `{cuda_ok_count}/{total_segs}` (fallbacks=`{cuda_fallbacks}`, ideaA=`{idea_a_used}`) | **Flashes:** `{cam_flashes}` | **Holes:** `{audio_mute_holes}`",
+            f"- **Render Time:** **`{report['render_time_sec']}s`** (`{timings}`) | **Phase1:** `{p1_times}`",
+            f"- **HW / Cost:** `{report['hw_tier']}` (`{hw['cpu_count']} vCPU`) | `concat={concat_mode}` | `motion={motion_backend}` | `CCU≈{report['ccu_compute_est']}`",
+            f"- **Cam Framing:** `{cam_framing_meta.get('mode')}` | detections=`{cam_framing_meta.get('detections')}` | edge_clipped=`{cam_framing_meta.get('edge_clipped')}`",
             f"- **Duration / Size / Bitrate:** `{final_dur:.1f}s` | `{final_size_mb:.2f} MB` | `{report['avg_bitrate_kbps']} kbps`",
-            f"- **Final Post-AAC Loudness:** `{final_loud['lufs']:.2f} LUFS` (`{'PASS' if lufs_pass else 'FAIL'}`) | **TP:** `{final_loud['tp']:.2f} dBTP` (`{'PASS' if tp_pass else 'FAIL'}`)",
+            f"- **Final Post-AAC Loudness ({audio_br}):** `{final_loud['lufs']:.2f} LUFS` (`{'PASS' if lufs_pass else 'FAIL'}`) | **TP:** `{final_loud['tp']:.2f} dBTP` (`{'PASS' if tp_pass else 'FAIL'}`)",
             f"- **Denoiser:** `{dn_info['engine']}` | **Linear Mode:** `{audio_info['linear_mode']}`",
             f"- **Sync:** `{sync_info['offset_start_sec']:+.4f}s` (conf `{sync_info['confidence_start']}`, ratio `{sync_info.get('peak_ratio_start', 0)}`, drift `{sync_info['drift_ms']:+.1f}ms`)",
             f"- **EDL:** `cuts={trim_stats['dead_air_cuts']}`, `kept_draw={trim_stats['drawing_kept']}`, `saved={trim_stats['saved_sec']}s` | **Chapters:** `{report['chapters_count']}`",
