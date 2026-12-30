@@ -568,6 +568,7 @@ def fused_align_and_broadcast(
 
     clean_mic = (snr_db is not None and snr_db >= 38.0 and (not force_denoise) and (not reverb_rescue))
     eq_tail = (
+        "aformat=sample_fmts=s16:channel_layouts=mono,"
         "highpass=f=80,"
         "equalizer=f=300:t=q:w=1.2:g=-2.0,"
         "equalizer=f=3200:t=q:w=1.0:g=2.0,"
@@ -578,16 +579,15 @@ def fused_align_and_broadcast(
     pre_norm = work_dir / "_pre_norm.wav"
 
     if clean_mic or skip_denoise:
-        dn_fx = "" if skip_denoise else "afftdn=nr=6:nf=-45:tn=1,"
         dn_info = {
-            "engine": "skipped" if skip_denoise else "snr-gated-afftdn",
+            "engine": "skipped" if skip_denoise else "snr-gated-bypass",
             "snr_db": round(snr_db, 1) if snr_db is not None else None,
             "reverb_rescue": False,
-            "flags": [] if skip_denoise else ["afftdn=nr=6:nf=-45:tn=1"],
+            "flags": [],
         }
-        # ONE single FFmpeg pass: align + light denoise + EQ/Comp/4xLimiter + loudnorm JSON measure!
+        # ONE single FFmpeg pass: align + s16 mono clamp (zero afftdn/deesser NaN holes!) + EQ/Comp/4xLimiter + loudnorm JSON measure!
         fc = (
-            f"[0:a]{','.join(af_align)},{dn_fx}asplit=2[asil][aeq];"
+            f"[0:a]{','.join(af_align)},aformat=sample_fmts=s16:channel_layouts=mono,asplit=2[asil][aeq];"
             f"[aeq]{eq_tail},asplit=2[aout][ameas];"
             f"[ameas]loudnorm=I={target_lufs}:TP={tp}:LRA={lra}:print_format=json,anullsink"
         )

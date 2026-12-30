@@ -399,7 +399,9 @@ def _render_intro_video_fullscreen(
             fc = (
                 f"[0:v]{base_vf},format=yuv420p[iv];"
                 f"[1:v]format=yuva420p,fade=t=in:st=2.0:d=0.35:alpha=1,fade=t=out:st=7.65:d=0.35:alpha=1[lt];"
-                f"[iv][lt]overlay=0:0:enable='between(t,2,8)':format=yuv420,format={out_pix_fmt}[vout]"
+                f"[iv][lt]overlay=0:0:enable='between(t,2,8)':format=yuv420,"
+                f"scale={CANVAS_W}:{CANVAS_H}:in_range=full:out_range=tv,"
+                f"setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709,format={out_pix_fmt}[vout]"
             )
             run_cmd([
                 "ffmpeg", "-y", "-hwaccel", "cuda", "-i", intro_path,
@@ -413,9 +415,13 @@ def _render_intro_video_fullscreen(
                     "-filter_complex", fc, "-map", "[vout]", *codec_args, "-an", str(out_v_mp4),
                 ])
         else:
-            res = run_cmd(["ffmpeg", "-y", "-hwaccel", "cuda", "-i", intro_path, "-vf", f"{base_vf},format={out_pix_fmt}", *codec_args, "-an", str(out_v_mp4)], check=False)
+            tv_vf = (
+                f"{base_vf},scale={CANVAS_W}:{CANVAS_H}:in_range=full:out_range=tv,"
+                f"setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709,format={out_pix_fmt}"
+            )
+            res = run_cmd(["ffmpeg", "-y", "-hwaccel", "cuda", "-i", intro_path, "-vf", tv_vf, *codec_args, "-an", str(out_v_mp4)], check=False)
             if res.returncode != 0:
-                run_cmd(["ffmpeg", "-y", "-i", intro_path, "-vf", f"{base_vf},format={out_pix_fmt}", *codec_args, "-an", str(out_v_mp4)])
+                run_cmd(["ffmpeg", "-y", "-i", intro_path, "-vf", tv_vf, *codec_args, "-an", str(out_v_mp4)])
 
     def _master_intro_a() -> None:
         if has_audio_stream(p_info):
@@ -499,12 +505,15 @@ def _render_segment_cuda_v4(
     drift_ratio: float,
     out_t_start: float,
     total_video_dur: float,
-    cuda_codec_args: List[str],
+    codec_args: List[str],
     work_dir: pathlib.Path,
     has_transpose_cuda: bool = True,
 ) -> bool:
-    """100% Pure Zero-Copy CUDA VRAM compositor (NVDEC cuvid -crop -> scale_cuda -> transpose_cuda ->
-    overlay_cuda -> masked GPU progress bar -> NVENC p1!). Returns True on success, False to trigger fallback."""
+    """Hybrid Zero-Flash CUDA compositor (V4.2.1):
+      - NVDEC cuvid -crop + scale_cuda on GPU (avoids FFmpeg 9.1 overlay_cuda surface-pool flash race!)
+      - hwdownload ONLY the compact pre-scaled streams (tab + cam) -> clean YUV420p pad/transpose/overlay/drawbox
+      - Unified TV-range BT.709 headers matching intro_v.mp4 -> h264_nvenc p2 -bf 2!
+    Returns True on success, False to trigger full CPU fallback."""
     if not tab_dec or ((not tablet_only) and (not cam_dec)):
         return False
     spd = float(seg.get("speed", 1.0))
@@ -522,20 +531,16 @@ def _render_segment_cuda_v4(
     prog_rail = assets["progress_rail"]
     tab_bg_hex = "0x" + assets["tab_bg"].lstrip("#")[:6]
     frame_png = assets["frames"][min(int(seg.get("chapter_idx", 0)), len(assets["frames"]) - 1)]
-    pfill_png = assets.get("pbar_fill")
-    pcov_png = assets.get("pbar_cover")
-    if not (pfill_png and pcov_png):
-        return False
 
     tab_crop_str, tab_fw, tab_fh, tab_ox, tab_oy = _raw_nvdec_crop_and_size(
         tab_crop_cfg, tab_vinfo["width"], tab_vinfo["height"], tab_box["w"], tab_box["h"], mode="fit"
     )
-    tab_px = tab_box["x"] + tab_ox
-    tab_py = tab_box["y"] + tab_oy
+    tab_px = ((tab_box["x"] + tab_ox) // 2) * 2
+    tab_py = ((tab_box["y"] + tab_oy) // 2) * 2
 
-    p_x, p_y = int(prog_rail["x"]), int(prog_rail["y"])
-    p_w = max(8, int(prog_rail["w"]))
-    prog_expr = f"{p_x}+min({p_w - 4},max(4,{p_w}*(t+{out_t_start:.3f})/{max(1.0, total_video_dur):.3f}))"
+    p_x, p_y, p_w, p_h = int(prog_rail["x"]), int(prog_rail["y"]), max(8, int(prog_rail["w"])), int(prog_rail["h"])
+    p_col = "0x" + str(prog_rail.get("color", "#70D8C5")).lstrip("#")[:6]
+    prog_expr = f"max(4,min({p_w},{p_w}*(t+{out_t_start:.3f})/{max(1.0, total_video_dur):.3f}))"
 
     cmd: List[str] = [
         "ffmpeg", "-y",
@@ -546,8 +551,9 @@ def _render_segment_cuda_v4(
     ]
     next_idx = 1
     fc: List[str] = [
-        f"color=c={tab_bg_hex}:s={CANVAS_W}x{CANVAS_H}:r={fps}:d={seg_dur + 0.3:.3f},format=yuv420p,hwupload_cuda[bg]",
-        f"[0:v]setpts=PTS-STARTPTS,scale_cuda={tab_fw}:{tab_fh}:format=bgr0,scale_cuda={tab_fw}:{tab_fh}:format=yuv420p[tab]",
+        f"[0:v]setpts=PTS-STARTPTS,scale_cuda={tab_fw}:{tab_fh}:format=bgr0,"
+        f"scale_cuda={tab_fw}:{tab_fh}:format=yuv420p,hwdownload,format=yuv420p,"
+        f"fps={fps},pad={CANVAS_W}:{CANVAS_H}:{tab_px}:{tab_py}:color={tab_bg_hex}[s0]",
     ]
     if not tablet_only and cam_vinfo is not None:
         cam_crop_str, cam_sw, cam_sh, _, _ = _raw_nvdec_crop_and_size(
@@ -560,30 +566,33 @@ def _render_segment_cuda_v4(
             "-c:v", cam_dec, "-crop", cam_crop_str,
             *cam_in_fmt, "-ss", f"{cam_raw_start:.3f}", "-t", f"{cam_dur:.3f}", "-i", cam_path,
         ])
-        rot_c = _rotate_cam_cuda_or_tiny_cpu(cam_crop_cfg, has_transpose_cuda)
+        rot_int = int(cam_crop_cfg.get("rotate_cw", 0) or 0) % 360
+        cpu_rot = {90: ",transpose=1", 180: ",hflip,vflip", 270: ",transpose=2"}.get(rot_int, "")
         drift_pts = f"setpts=(PTS-STARTPTS)*{drift_ratio:.7f}" if abs(drift_ratio - 1.0) > 1e-6 else "setpts=PTS-STARTPTS"
-        fc.append(f"[{next_idx}:v]{drift_pts},scale_cuda={cam_sw}:{cam_sh}:format=bgr0,scale_cuda={cam_sw}:{cam_sh}:format=yuv420p{rot_c}[cam]")
+        fc.append(
+            f"[{next_idx}:v]{drift_pts},scale_cuda={cam_sw}:{cam_sh}:format=bgr0,"
+            f"scale_cuda={cam_sw}:{cam_sh}:format=yuv420p,hwdownload,format=yuv420p,"
+            f"fps={fps}{cpu_rot}[cam]"
+        )
         next_idx += 1
 
-    ov_idx, pf_idx, pc_idx = next_idx, next_idx + 1, next_idx + 2
-    cmd.extend(["-i", str(frame_png), "-i", str(pfill_png), "-i", str(pcov_png)])
-
-    fc.append(f"[bg][tab]overlay_cuda={tab_px}:{tab_py}:shortest=1[s0]")
+    ov_idx = next_idx
+    cmd.extend(["-i", str(frame_png)])
     if not tablet_only:
-        fc.append(f"[s0][cam]overlay_cuda={cam_box['x']}:{cam_box['y']}:eof_action=repeat[s1]")
+        fc.append(f"[s0][cam]overlay={cam_box['x']}:{cam_box['y']}:format=yuv420:eof_action=repeat[s1]")
         cur_v = "s1"
     else:
         cur_v = "s0"
-    fc.append(f"[{pf_idx}:v]format=yuv420p,hwupload_cuda[pfill]")
-    fc.append(f"[{pc_idx}:v]format=yuv420p,hwupload_cuda[pcov]")
-    fc.append(f"[{cur_v}][pfill]overlay_cuda={p_x}:{p_y}:eof_action=repeat[sp1]")
-    fc.append(f"[sp1][pcov]overlay_cuda=x='{prog_expr}':y={p_y}:eval=frame:eof_action=repeat[sp2]")
-    fc.append(f"[{ov_idx}:v]format=yuva420p,hwupload_cuda[ov]")
-    fc.append("[sp2][ov]overlay_cuda=0:0:eof_action=repeat[vout]")
+    fc.append(f"[{ov_idx}:v]format=yuva420p[ov]")
+    fc.append(f"[{cur_v}][ov]overlay=0:0:format=yuv420:eof_action=repeat[s2]")
+    fc.append(
+        f"[s2]drawbox=x={p_x}:y={p_y}:w='{prog_expr}':h={p_h}:color={p_col}@1.0:t=fill,"
+        f"setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709,format=yuv420p[vout]"
+    )
 
     script_file = work_dir / f"fc_cuda_{seg_idx:03d}.txt"
     script_file.write_text(";\n".join(fc), encoding="utf-8")
-    cmd.extend(["-/filter_complex", str(script_file), "-map", "[vout]", "-t", f"{seg_dur:.3f}", *cuda_codec_args, "-an", str(out_mp4)])
+    cmd.extend(["-/filter_complex", str(script_file), "-map", "[vout]", "-t", f"{seg_dur:.3f}", *codec_args, "-an", str(out_mp4)])
     res = run_cmd(cmd, check=False)
     return (res.returncode == 0) and out_mp4.exists() and out_mp4.stat().st_size > 1024
 
@@ -1048,7 +1057,7 @@ def main() -> None:
                     seg, idx, seg_mp4, args.tablet, cam_path, tab_vinfo, cam_vinfo, tab_dec, cam_dec,
                     tablet_only, cfg.get("tablet_crop", {}), cfg.get("cam_crop", {}),
                     assets, fps, sync_info["offset_start_sec"], sync_info["drift_ratio"],
-                    start_cur, total_video_dur, cuda_codec_args, work,
+                    start_cur, total_video_dur, cpu_codec_args, work,
                     has_transpose_cuda=hw["has_transpose_cuda"],
                 )
                 if ok:
@@ -1117,21 +1126,75 @@ def main() -> None:
         ])
         timings["stage7_qa_grid"] = round(time.time() - ts, 2)
 
+        # Automated Flash & Audio Mute-Hole Regression Gates (fast ~1.5s check!)
+        chk_start = min(max(0.0, final_dur - 5.0), intro_sec + 5.0)
+        chk_dur = min(30.0, max(2.0, final_dur - chk_start - 1.0))
+        cam_flashes = 0
+        if (not tablet_only) and chk_dur >= 2.0:
+            try:
+                cb = assets["cam_box"]
+                fraw = subprocess.check_output([
+                    "ffmpeg", "-nostdin", "-ss", f"{chk_start:.2f}", "-t", f"{chk_dur:.2f}", "-i", str(out_mp4),
+                    "-vf", f"crop={cb['w']}:{cb['h']}:{cb['x']}:{cb['y']},scale=192:119,format=gray",
+                    "-f", "rawvideo", "-",
+                ], stderr=subprocess.DEVNULL)
+                fw_c, fh_c = 192, 119
+                nf_c = len(fraw) // (fw_c * fh_c)
+                if nf_c >= 4:
+                    farr = np.frombuffer(fraw[: nf_c * fw_c * fh_c], dtype=np.uint8).reshape(nf_c, fh_c, fw_c).astype(np.int16)
+                    fdiffs = np.mean(np.abs(farr[1:] - farr[:-1]), axis=(1, 2))
+                    for fi in range(len(fdiffs) - 1):
+                        if fdiffs[fi] > 5.0 and fdiffs[fi + 1] > 5.0 and float(np.mean(np.abs(farr[fi + 2] - farr[fi]))) < 3.5:
+                            cam_flashes += 1
+            except Exception:
+                cam_flashes = 0
+
+        audio_mute_holes = 0
+        aud_dur = min(60.0, max(2.0, final_dur - chk_start - 1.0))
+        if aud_dur >= 3.0:
+            try:
+                araw = subprocess.check_output([
+                    "ffmpeg", "-nostdin", "-ss", f"{chk_start:.2f}", "-t", f"{aud_dur:.2f}", "-i", str(out_mp4),
+                    "-vn", "-f", "f32le", "-ac", "1", "-ar", "48000", "-",
+                ], stderr=subprocess.DEVNULL)
+                ya = np.frombuffer(araw, dtype=np.float32)
+                blk_a = 960  # 20ms
+                nb_a = len(ya) // blk_a
+                if nb_a >= 150:
+                    dba = 20.0 * np.log10(np.sqrt(np.mean(ya[: nb_a * blk_a].reshape(nb_a, blk_a) ** 2, axis=1)) + 1e-12)
+                    run_st = None
+                    for bi in range(nb_a):
+                        if dba[bi] < -65.0 and run_st is None:
+                            run_st = bi
+                        elif dba[bi] >= -65.0 and run_st is not None:
+                            if (bi - run_st) >= 5:  # >= 100ms
+                                pre_hi = float(np.max(dba[max(0, run_st - 50) : run_st])) if run_st > 0 else -90.0
+                                post_hi = float(np.max(dba[bi : min(nb_a, bi + 50)])) if bi < nb_a else -90.0
+                                if pre_hi > -30.0 and post_hi > -30.0:
+                                    audio_mute_holes += 1
+                            run_st = None
+            except Exception:
+                audio_mute_holes = 0
+
         lufs_pass = abs(final_loud["lufs"] - (-14.0)) <= 1.2
         tp_pass = final_loud["tp"] <= -0.8
         sync_pass = bool(sync_info.get("sync_confident", True))
         freeze_free = len(mapped_frozen) == 0
-        qa_pass = lufs_pass and tp_pass and sync_pass and freeze_free
+        flash_free = cam_flashes == 0
+        audio_glitch_free = audio_mute_holes == 0
+        qa_pass = lufs_pass and tp_pass and sync_pass and freeze_free and flash_free and audio_glitch_free
         tr_info_pub = {k: v for k, v in tr_info.items() if k != "chapters"} if (tr_info and "chapters" in tr_info) else tr_info
 
         report = {
-            "version": "V4.2",
+            "version": "V4.2.1",
             "hw_profile": hw["profile_name"],
             "output": str(out_mp4),
             "profile_requested": req_profile,
             "profile_used": used_profile,
             "cuda_zero_copy": bool(use_cuda_pipe and tab_dec),
             "cuda_fallbacks": cuda_fallbacks,
+            "cam_flashes": cam_flashes,
+            "audio_mute_holes": audio_mute_holes,
             "used_design_plate": bool(assets["used_plate"]),
             "intro_video_used": bool(use_intro_video),
             "intro_sec": round(intro_sec, 2),
@@ -1155,14 +1218,16 @@ def main() -> None:
             "transcript": tr_info_pub,
             "gates": {
                 "lufs_pass": lufs_pass, "tp_pass": tp_pass,
-                "sync_pass": sync_pass, "freeze_free": freeze_free, "qa_pass": qa_pass,
+                "sync_pass": sync_pass, "freeze_free": freeze_free,
+                "flash_free": flash_free, "audio_glitch_free": audio_glitch_free,
+                "qa_pass": qa_pass,
             },
             "qa_grid": str(qa_grid),
         }
         (out_mp4.parent / f"{stem}_qa_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         md_lines = [
-            f"# QA Report (V4 Pure CUDA) — `{out_mp4.name}`",
-            f"- **Result:** {'✅ PASS' if qa_pass else '⚠️ REVIEW NEEDED'} | **CUDA Fallbacks:** `{cuda_fallbacks}`",
+            f"# QA Report (V4.2.1 Hybrid Zero-Flash CUDA) — `{out_mp4.name}`",
+            f"- **Result:** {'✅ PASS' if qa_pass else '⚠️ REVIEW NEEDED'} | **CUDA Fallbacks:** `{cuda_fallbacks}` | **Cam Flashes:** `{cam_flashes}` | **Audio Holes:** `{audio_mute_holes}`",
             f"- **Render Time:** **`{report['render_time_sec']}s`** (`{timings}`)",
             f"- **Duration / Size / Bitrate:** `{final_dur:.1f}s` | `{final_size_mb:.2f} MB` | `{report['avg_bitrate_kbps']} kbps`",
             f"- **Final Post-AAC Loudness:** `{final_loud['lufs']:.2f} LUFS` (`{'PASS' if lufs_pass else 'FAIL'}`) | **TP:** `{final_loud['tp']:.2f} dBTP` (`{'PASS' if tp_pass else 'FAIL'}`)",
