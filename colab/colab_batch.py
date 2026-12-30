@@ -317,6 +317,120 @@ def _upload_sidecars_verified(service, local_out_mp4: pathlib.Path, out_folder_i
     return uploaded
 
 
+def _parse_srt_ms(ts: str) -> int:
+    h, m, rest = ts.strip().split(":")
+    s, ms = rest.replace(".", ",").split(",")
+    return ((int(h) * 3600 + int(m) * 60 + int(s)) * 1000) + int(ms)
+
+
+def _fmt_srt_ms(ms: int) -> str:
+    ms = max(0, int(ms))
+    h, r = divmod(ms, 3_600_000)
+    m, r = divmod(r, 60_000)
+    s, ms = divmod(r, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def _merge_srts(part_srts: List[Tuple[pathlib.Path, float]], out_srt: pathlib.Path) -> None:
+    blocks: List[str] = []
+    idx = 1
+    offset_ms = 0
+    for srt_p, dur_sec in part_srts:
+        if srt_p.exists():
+            txt = srt_p.read_text(encoding="utf-8", errors="replace").strip()
+            if txt:
+                for chunk in re.split(r"\r?\n\s*\r?\n", txt):
+                    lines = [ln.rstrip() for ln in chunk.splitlines() if ln.strip()]
+                    if len(lines) >= 2 and "-->" in lines[1]:
+                        t0_s, t1_s = [x.strip() for x in lines[1].split("-->", 1)]
+                        try:
+                            t0 = _parse_srt_ms(t0_s) + offset_ms
+                            t1 = _parse_srt_ms(t1_s) + offset_ms
+                            body = "\n".join(lines[2:])
+                            blocks.append(f"{idx}\n{_fmt_srt_ms(t0)} --> {_fmt_srt_ms(t1)}\n{body}\n")
+                            idx += 1
+                        except Exception:
+                            continue
+        offset_ms += int(round(dur_sec * 1000.0))
+    if blocks:
+        out_srt.write_text("\n".join(blocks), encoding="utf-8")
+
+
+def _merge_all_outputs_on_drive(
+    service,
+    out_folder_id: str,
+    teacher_slug: str,
+    work_dir: pathlib.Path,
+    preview_dir: pathlib.Path,
+) -> Optional[Dict[str, Any]]:
+    """Download all chronological *_edited.mp4 parts in out_folder_id, losslessly concat (-c copy),
+    merge .srt files with exact cumulative offsets, upload FULL_LECTURE.mp4 + .srt verified, and clean up."""
+    children = _list_folder_children(service, out_folder_id, include_folders=False)
+    mp4_parts = sorted(
+        [c for c in children if c["name"].endswith("_edited.mp4") and c["size_int"] > 1_000_000],
+        key=lambda x: x["name"].lower(),
+    )
+    if len(mp4_parts) < 2:
+        print(f"[MERGE] Only {len(mp4_parts)} edited part(s) found — skipping full merge.")
+        return None
+
+    merge_dir = work_dir / "_merge_final"
+    shutil.rmtree(merge_dir, ignore_errors=True)
+    merge_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        local_mp4s: List[pathlib.Path] = []
+        part_srts: List[Tuple[pathlib.Path, float]] = []
+        child_by_name = {c["name"]: c for c in children}
+
+        print(f"\n[MERGE] Losslessly merging {len(mp4_parts)} parts into one FULL lecture...")
+        for p in mp4_parts:
+            lp = _download_drive_file(service, p["id"], merge_dir / p["name"], p["size_int"])
+            local_mp4s.append(lp)
+            dur = get_duration(probe_media(lp))
+            srt_name = p["name"].replace(".mp4", ".srt")
+            lsrt = merge_dir / srt_name
+            if srt_name in child_by_name:
+                _download_drive_file(service, child_by_name[srt_name]["id"], lsrt, child_by_name[srt_name]["size_int"])
+            part_srts.append((lsrt, dur))
+
+        concat_txt = merge_dir / "merge_list.txt"
+        concat_txt.write_text("\n".join(f"file '{lp.as_posix()}'" for lp in local_mp4s), encoding="utf-8")
+
+        full_name = f"{teacher_slug}_FULL_LECTURE.mp4"
+        full_mp4 = merge_dir / full_name
+        r = subprocess.run(
+            ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt), "-c", "copy", "-movflags", "+faststart", str(full_mp4)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        if r.returncode != 0 or not full_mp4.exists() or full_mp4.stat().st_size < 1_000_000:
+            print(f"[MERGE] ERROR: FFmpeg concat failed: {(r.stderr or '')[-400:]}")
+            return None
+
+        full_dur = get_duration(probe_media(full_mp4))
+        full_mb = full_mp4.stat().st_size / (1024 * 1024)
+        print(f"[MERGE] Ready: {full_name} ({full_dur/60:.1f} min, {full_mb:.1f} MB) — uploading verified to Drive...")
+        up_mp4 = _upload_verified(service, full_mp4, out_folder_id, replace_existing=True)
+
+        full_srt = merge_dir / f"{teacher_slug}_FULL_LECTURE.srt"
+        _merge_srts(part_srts, full_srt)
+        up_srt = None
+        if full_srt.exists() and full_srt.stat().st_size > 10:
+            up_srt = _upload_verified(service, full_srt, out_folder_id, replace_existing=True)
+            shutil.copy2(full_srt, preview_dir / full_srt.name)
+
+        print(f"[MERGE] VERIFIED ON DRIVE -> {up_mp4['url']}")
+        return {
+            "name": full_name,
+            "parts_merged": [p["name"] for p in mp4_parts],
+            "duration_sec": round(full_dur, 2),
+            "size_mb": round(full_mb, 2),
+            "url": up_mp4["url"],
+            "srt_url": up_srt["url"] if up_srt else None,
+        }
+    finally:
+        shutil.rmtree(merge_dir, ignore_errors=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Zero-Bandwidth Colab Streaming Batch Runner (V4.2, 100% Drive API v3)")
     ap.add_argument("--drive-folder", required=True, help="Google Drive raw folder URL or ID")
@@ -335,6 +449,7 @@ def main() -> None:
     ap.add_argument("--reverb-rescue", action="store_true")
     ap.add_argument("--no-transcribe", action="store_true")
     ap.add_argument("--no-gemini", action="store_true")
+    ap.add_argument("--merge-final", action="store_true", help="Losslessly stitch all completed *_edited.mp4 parts into one FULL lecture video at the end")
     args = ap.parse_args()
 
     folder_id = extract_folder_id(args.drive_folder)
@@ -522,7 +637,7 @@ def main() -> None:
                 continue
 
             local_out_mp4 = local_out_dir / out_mp4_name
-            lesson_title = f"Part {processed}: {pair_id}"
+            lesson_title = f"الجزء {processed}: {args.lesson_meta}" if args.lesson_meta else f"الجزء {processed}"
             cmd = [
                 sys.executable, "-u", str(edit_script),
                 "--config", str(cfg_path),
@@ -575,6 +690,13 @@ def main() -> None:
             shutil.rmtree(tmp_render_dir, ignore_errors=True)
             shutil.rmtree(local_out_dir, ignore_errors=True)
 
+    # Optional: losslessly merge all completed *_edited.mp4 parts into ONE single FULL lecture video!
+    merged_info = None
+    if args.merge_final:
+        merged_info = _merge_all_outputs_on_drive(service, out_folder_id, args.teacher_slug, work_dir, preview_dir)
+        if merged_info:
+            import_links.insert(0, f"FULL_LECTURE ({merged_info['duration_sec']/60:.1f}m)\t{merged_info['url']}")
+
     # Save & upload manifest + Mutafoq import links
     links_txt = preview_dir / "mutafoq_import_links.txt"
     links_txt.write_text("\n".join(import_links) if import_links else "No completed uploads.", encoding="utf-8")
@@ -584,6 +706,7 @@ def main() -> None:
         "outputs_folder_url": f"https://drive.google.com/drive/folders/{out_folder_id}",
         "teacher_slug": args.teacher_slug,
         "standalone_intro": str(intro_path) if intro_path else None,
+        "merged_full_lecture": merged_info,
         "results": summary_results,
     }
     summary_path = preview_dir / "colab_batch_summary.json"
