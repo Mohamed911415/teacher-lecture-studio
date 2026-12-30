@@ -12,7 +12,9 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
+import io
 import json
 import mimetypes
 import os
@@ -356,15 +358,112 @@ def _merge_srts(part_srts: List[Tuple[pathlib.Path, float]], out_srt: pathlib.Pa
         out_srt.write_text("\n".join(blocks), encoding="utf-8")
 
 
+def _rebuild_runs_history(service, outputs_root_id: str, preview_dir: pathlib.Path) -> Dict[str, Any]:
+    """Option B (V4.3): Idempotently rebuild runs_history.csv & runs_history.md from every
+    *_qa_report.json under Mutafoq_Lecture_Studio/outputs/ (zero duplicate/corruption risk,
+    auto-backfills V4.2.1 Parts 1–5!)."""
+    rows: List[Dict[str, Any]] = []
+    subfolders = [
+        item for item in _list_folder_children(service, outputs_root_id, include_folders=True)
+        if item.get("mimeType") == FOLDER_MIME
+    ]
+    for sf in subfolders:
+        slug = sf["name"]
+        for item in _list_folder_children(service, sf["id"], include_folders=False):
+            if not item["name"].endswith("_qa_report.json"):
+                continue
+            tmp_p = preview_dir / f"_hist_{item['id']}.json"
+            try:
+                _download_drive_file(service, item["id"], tmp_p, item["size_int"])
+                r = json.loads(tmp_p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            finally:
+                tmp_p.unlink(missing_ok=True)
+            tsec = r.get("timings_sec") or {}
+            edl = r.get("edl_stats") or {}
+            body_s = float(edl.get("after_sec") or r.get("duration_sec") or 0.0)
+            s6 = float(tsec.get("stage6_cuda_composite_and_mux") or 0.0)
+            segs = int(r.get("cuda_segments_total") or edl.get("segments") or 0)
+            fb = int(r.get("cuda_fallbacks") or 0)
+            ok_segs = int(r.get("cuda_segments_ok") if "cuda_segments_ok" in r else max(0, segs - fb))
+            rate = float(r.get("ccu_rate_per_hr") or (1.32 if "colab" in str(r.get("hw_profile", "")) else 0.0))
+            wall_s = float(r.get("render_time_sec") or 0.0)
+            ccu_est = float(r.get("ccu_compute_est") if "ccu_compute_est" in r else round((wall_s / 3600.0) * rate, 4))
+            cf = r.get("cam_framing") or {}
+            rows.append({
+                "ts": r.get("timestamp_utc") or "",
+                "ver": r.get("version") or "",
+                "git_sha": r.get("git_sha") or "",
+                "teacher_slug": r.get("teacher_slug") or slug,
+                "part_id": item["name"].replace("_edited_qa_report.json", "").replace("_qa_report.json", ""),
+                "hw_tier": r.get("hw_tier") or r.get("hw_profile") or "",
+                "vcpus": r.get("vcpus") or "",
+                "body_sec": round(body_s, 1),
+                "segs": segs,
+                "s1_probe_s": round(float(tsec.get("stage1_probe") or 0.0), 2),
+                "s4_p1_s": round(float(tsec.get("stage4_phase1_dag") or 0.0), 2),
+                "s6_comp_s": round(s6, 2),
+                "s6_rt_ratio": round(body_s / s6, 3) if s6 > 0 else 0.0,
+                "wall_s": round(wall_s, 2),
+                "ccu_rate_hr": rate,
+                "ccu_compute_est": ccu_est,
+                "cuda_ok_of_total": f"{ok_segs}/{segs}",
+                "motion_backend": r.get("motion_backend") or "",
+                "tp_final_db": (r.get("loudness_final_mp4") or {}).get("tp", ""),
+                "cam_framing_mode": cf.get("mode", ""),
+                "cam_edge_clipped": cf.get("edge_clipped", ""),
+                "qa_pass": (r.get("gates") or {}).get("qa_pass", ""),
+            })
+
+    rows.sort(key=lambda x: (str(x["teacher_slug"]), str(x["part_id"]), str(x["ver"]), str(x["ts"])))
+    cols = [
+        "ts", "ver", "git_sha", "teacher_slug", "part_id", "hw_tier", "vcpus",
+        "body_sec", "segs", "s1_probe_s", "s4_p1_s", "s6_comp_s", "s6_rt_ratio",
+        "wall_s", "ccu_rate_hr", "ccu_compute_est", "cuda_ok_of_total",
+        "motion_backend", "tp_final_db", "cam_framing_mode", "cam_edge_clipped", "qa_pass",
+    ]
+    csv_path = preview_dir / "runs_history.csv"
+    with open(csv_path, "w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=cols)
+        w.writeheader()
+        w.writerows(rows)
+
+    md_lines = [
+        "# Teacher Lecture Studio — Runs History",
+        "",
+        f"> Auto-rebuilt from `{len(rows)}` `*_qa_report.json` files under `Mutafoq_Lecture_Studio/outputs/`.",
+        "",
+        "| Ver | Teacher | Part | Tier | Body (s) | S1 (s) | S4 (s) | S6 (s) | S6 RT× | Wall (s) | CCU est | CUDA OK | TP (dB) | Face | Clipped | QA |",
+        "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---|---|---|",
+    ]
+    for row in rows:
+        md_lines.append(
+            f"| {row['ver']} | {row['teacher_slug']} | `{row['part_id'][-18:]}` | {row['hw_tier']} "
+            f"| {row['body_sec']} | {row['s1_probe_s']} | {row['s4_p1_s']} | {row['s6_comp_s']} | {row['s6_rt_ratio']}× "
+            f"| {row['wall_s']} | {row['ccu_compute_est']} | {row['cuda_ok_of_total']} | {row['tp_final_db']} "
+            f"| {row['cam_framing_mode']} | {row['cam_edge_clipped']} | {'✅' if row['qa_pass'] else '⚠️'} |"
+        )
+    md_path = preview_dir / "runs_history.md"
+    md_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+
+    up_csv = _upload_verified(service, csv_path, outputs_root_id, replace_existing=True)
+    up_md = _upload_verified(service, md_path, outputs_root_id, replace_existing=True)
+    print(f"[HISTORY] Rebuilt runs_history ({len(rows)} rows) -> {up_md['url']}")
+    return {"rows": len(rows), "csv_url": up_csv["url"], "md_url": up_md["url"]}
+
+
 def _merge_all_outputs_on_drive(
     service,
     out_folder_id: str,
     teacher_slug: str,
     work_dir: pathlib.Path,
     preview_dir: pathlib.Path,
+    done_parts_dir: Optional[pathlib.Path] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Download all chronological *_edited.mp4 parts in out_folder_id, losslessly concat (-c copy),
-    merge .srt files with exact cumulative offsets, upload FULL_LECTURE.mp4 + .srt verified, and clean up."""
+    """Reuse already-rendered local MP4+SRT in done_parts_dir first (saves Drive re-download!),
+    pull only missing chronological *_edited.mp4 parts from Drive, losslessly concat (-c copy),
+    merge .srt files with exact cumulative offsets, upload FULL_LECTURE.mp4 + .srt verified."""
     children = _list_folder_children(service, out_folder_id, include_folders=False)
     mp4_parts = sorted(
         [c for c in children if c["name"].endswith("_edited.mp4") and c["size_int"] > 1_000_000],
@@ -384,13 +483,22 @@ def _merge_all_outputs_on_drive(
 
         print(f"\n[MERGE] Losslessly merging {len(mp4_parts)} parts into one FULL lecture...")
         for p in mp4_parts:
-            lp = _download_drive_file(service, p["id"], merge_dir / p["name"], p["size_int"])
+            cached = (done_parts_dir / p["name"]) if done_parts_dir else None
+            if cached and cached.exists() and cached.stat().st_size == p["size_int"]:
+                lp = cached
+                print(f"    ♻ Reusing local {p['name']} (0 bytes re-downloaded)")
+            else:
+                lp = _download_drive_file(service, p["id"], merge_dir / p["name"], p["size_int"])
             local_mp4s.append(lp)
             dur = get_duration(probe_media(lp))
             srt_name = p["name"].replace(".mp4", ".srt")
-            lsrt = merge_dir / srt_name
-            if srt_name in child_by_name:
-                _download_drive_file(service, child_by_name[srt_name]["id"], lsrt, child_by_name[srt_name]["size_int"])
+            cached_srt = (done_parts_dir / srt_name) if done_parts_dir else None
+            if cached_srt and cached_srt.exists() and cached_srt.stat().st_size > 0:
+                lsrt = cached_srt
+            else:
+                lsrt = merge_dir / srt_name
+                if srt_name in child_by_name:
+                    _download_drive_file(service, child_by_name[srt_name]["id"], lsrt, child_by_name[srt_name]["size_int"])
             part_srts.append((lsrt, dur))
 
         concat_txt = merge_dir / "merge_list.txt"
@@ -450,7 +558,12 @@ def main() -> None:
     ap.add_argument("--no-transcribe", action="store_true")
     ap.add_argument("--no-gemini", action="store_true")
     ap.add_argument("--merge-final", action="store_true", help="Losslessly stitch all completed *_edited.mp4 parts into one FULL lecture video at the end")
+    ap.add_argument("--only-part", default="", help="Optional substring filter (e.g. '07-37-18-655') to process only matching tablet part(s)")
+    ap.add_argument("--force-overwrite", action="store_true", help="Re-render and overwrite parts even if already on Drive")
+    ap.add_argument("--fps", type=int, default=0, help="Optional output FPS override (e.g. 20 or 25)")
+    ap.add_argument("--ccu-rate", type=float, default=1.32, help="Colab CU/hr burn rate snapshot for telemetry & history")
     args = ap.parse_args()
+    batch_t0 = time.time()
 
     folder_id = extract_folder_id(args.drive_folder)
     assets_dir = pathlib.Path(args.assets_dir).resolve()
@@ -569,13 +682,19 @@ def main() -> None:
 
     edit_script = SCRIPT_ROOT / "scripts" / "edit_lecture.py"
     has_gemini = bool(os.environ.get("GEMINI_API_KEY", "").strip()) and (not args.no_gemini)
+    done_parts_dir = work_dir / "done_parts"
+    if done_parts_dir.exists():
+        shutil.rmtree(done_parts_dir, ignore_errors=True)
+    done_parts_dir.mkdir(parents=True, exist_ok=True)
     summary_results: List[Dict[str, Any]] = []
     import_links: List[str] = []
-    processed = 0
+    part_num = 0
+    rendered_count = 0
+    hf_offline_set = False
 
     # 5. Stream camera groups ONE group at a time
     for gi, grp in enumerate(main_groups):
-        if args.max_parts > 0 and processed >= args.max_parts:
+        if args.max_parts > 0 and rendered_count >= args.max_parts:
             print(f"[COLAB-BATCH] Reached --max-parts={args.max_parts}; stopping.")
             break
 
@@ -595,6 +714,7 @@ def main() -> None:
         print(f"\n[GROUP {gi+1}/{len(main_groups)}] Downloading {grp_names} ({grp_gb:.2f} GB) | Free SSD: {free_now_gb:.1f} GB")
 
         local_cams: List[pathlib.Path] = []
+        upload_ok = False
         try:
             for g in grp:
                 local_cams.append(_download_drive_file(service, g["id"], cur_cam_dir / g["name"], g["size_int"]))
@@ -625,19 +745,26 @@ def main() -> None:
             tab["matched"] = True
             pair_id = tab["path"].stem
             out_mp4_name = f"{pair_id}_edited.mp4"
-            processed += 1
+            part_num += 1
 
-            # Resumable check strictly inside outputs/<slug> folder ID!
-            existing = _find_child_file(service, out_folder_id, out_mp4_name)
-            if existing and int(existing.get("size") or 0) > 1_000_000:
-                url = f"https://drive.google.com/file/d/{existing['id']}/view"
-                print(f"  [SKIP] Already uploaded & verified in Drive outputs folder: {out_mp4_name}")
-                import_links.append(f"{pair_id}\t{url}")
-                summary_results.append({"id": pair_id, "group": grp_names, "status": "skipped_exists", "url": url})
+            # Optional --only-part substring filter (e.g. re-render Part 3 ONLY!)
+            if args.only_part and args.only_part not in pair_id and not any(args.only_part in nm for nm in grp_names):
+                print(f"  [FILTER] Skipping {pair_id} (does not match --only-part={args.only_part!r})")
                 continue
 
+            # Resumable check strictly inside outputs/<slug> folder ID!
+            if not args.force_overwrite:
+                existing = _find_child_file(service, out_folder_id, out_mp4_name)
+                if existing and int(existing.get("size") or 0) > 1_000_000:
+                    url = f"https://drive.google.com/file/d/{existing['id']}/view"
+                    print(f"  [SKIP] Already uploaded & verified in Drive outputs folder: {out_mp4_name}")
+                    import_links.append(f"{pair_id}\t{url}")
+                    summary_results.append({"id": pair_id, "group": grp_names, "status": "skipped_exists", "url": url})
+                    continue
+
+            rendered_count += 1
             local_out_mp4 = local_out_dir / out_mp4_name
-            lesson_title = f"الجزء {processed}: {args.lesson_meta}" if args.lesson_meta else f"الجزء {processed}"
+            lesson_title = f"الجزء {part_num}: {args.lesson_meta}" if args.lesson_meta else f"الجزء {part_num}"
             cmd = [
                 sys.executable, "-u", str(edit_script),
                 "--config", str(cfg_path),
@@ -645,12 +772,15 @@ def main() -> None:
                 "--cam", *[str(p) for p in local_cams],
                 "--lesson-title", lesson_title,
                 "--profile", args.profile,
+                "--ccu-rate", str(args.ccu_rate),
                 "--temp-dir", str(tmp_render_dir),
                 "--out", str(local_out_mp4),
             ]
+            if args.fps > 0:
+                cmd.extend(["--fps", str(args.fps)])
             if args.lesson_meta:
                 cmd.extend(["--lesson-meta", args.lesson_meta])
-            if args.use_intro and intro_path is not None and processed == 1:
+            if args.use_intro and intro_path is not None and part_num == 1:
                 cmd.extend(["--intro-video", str(intro_path)])
             if not args.no_transcribe:
                 cmd.append("--transcribe")
@@ -663,15 +793,32 @@ def main() -> None:
             if args.reverb_rescue:
                 cmd.append("--reverb-rescue")
 
-            print(f"  [RENDER] {pair_id} (sync={sc['offset_start_sec']:+.3f}s, conf={sc['confidence_start']})")
+            print(f"  [RENDER] {pair_id} (part {part_num}, sync={sc['offset_start_sec']:+.3f}s, conf={sc['confidence_start']})", flush=True)
             t_r = time.time()
             rc = subprocess.run(cmd).returncode
             elapsed = round(time.time() - t_r, 1)
 
             if rc == 0 and local_out_mp4.exists():
                 uploaded = _upload_sidecars_verified(service, local_out_mp4, out_folder_id, preview_dir)
+                upload_ok = True
                 mp4_url = uploaded[out_mp4_name]["url"]
                 import_links.append(f"{pair_id}\t{mp4_url}")
+                # Cache finished MP4 + SRT locally until --merge-final finishes!
+                if args.merge_final:
+                    shutil.move(str(local_out_mp4), str(done_parts_dir / out_mp4_name))
+                    srt_src = local_out_dir / f"{local_out_mp4.stem}.srt"
+                    if srt_src.exists():
+                        shutil.move(str(srt_src), str(done_parts_dir / srt_src.name))
+                qa_info = {}
+                qa_p = local_out_dir / f"{local_out_mp4.stem}_qa_report.json"
+                if qa_p.exists():
+                    try:
+                        qa_info = json.loads(qa_p.read_text(encoding="utf-8"))
+                    except Exception:
+                        qa_info = {}
+                if (not args.no_transcribe) and (not hf_offline_set):
+                    os.environ["HF_HUB_OFFLINE"] = "1"
+                    hf_offline_set = True
                 summary_results.append({
                     "id": pair_id,
                     "group": grp_names,
@@ -679,34 +826,58 @@ def main() -> None:
                     "exit_code": 0,
                     "render_sec": elapsed,
                     "uploaded_files": len(uploaded),
+                    "cuda_ok": f"{qa_info.get('cuda_segments_ok', 0)}/{qa_info.get('cuda_segments_total', 0)}",
+                    "cuda_fallbacks": qa_info.get("cuda_fallbacks", None),
+                    "cam_edge_clipped": (qa_info.get("cam_framing") or {}).get("edge_clipped", False),
+                    "qa_pass": (qa_info.get("gates") or {}).get("qa_pass", None),
                     "url": mp4_url,
                 })
-                print(f"  [VERIFIED] {pair_id} | {elapsed}s | {len(uploaded)} files verified on Drive -> {mp4_url}")
+                print(f"  [VERIFIED] {pair_id} | {elapsed}s | cuda_fb={qa_info.get('cuda_fallbacks')} | {len(uploaded)} files verified -> {mp4_url}", flush=True)
             else:
                 summary_results.append({"id": pair_id, "group": grp_names, "status": "error", "exit_code": rc, "render_sec": elapsed})
-                print(f"  [ERROR] {pair_id} failed with rc={rc} after {elapsed}s")
+                print(f"  [ERROR] {pair_id} failed with rc={rc} after {elapsed}s (local output preserved for inspection!)", flush=True)
         finally:
             shutil.rmtree(cur_cam_dir, ignore_errors=True)
             shutil.rmtree(tmp_render_dir, ignore_errors=True)
-            shutil.rmtree(local_out_dir, ignore_errors=True)
+            if upload_ok:
+                shutil.rmtree(local_out_dir, ignore_errors=True)
 
     # Optional: losslessly merge all completed *_edited.mp4 parts into ONE single FULL lecture video!
     merged_info = None
     if args.merge_final:
-        merged_info = _merge_all_outputs_on_drive(service, out_folder_id, args.teacher_slug, work_dir, preview_dir)
+        merged_info = _merge_all_outputs_on_drive(
+            service, out_folder_id, args.teacher_slug, work_dir, preview_dir, done_parts_dir=done_parts_dir,
+        )
+        shutil.rmtree(done_parts_dir, ignore_errors=True)
         if merged_info:
             import_links.insert(0, f"FULL_LECTURE ({merged_info['duration_sec']/60:.1f}m)\t{merged_info['url']}")
 
-    # Save & upload manifest + Mutafoq import links
+    # Option B: Idempotently rebuild runs_history.csv & runs_history.md across all teachers
+    hist_info = None
+    try:
+        hist_info = _rebuild_runs_history(service, outputs_root_id, preview_dir)
+    except Exception as exc:
+        print(f"[HISTORY] WARN: rebuild skipped: {exc}", flush=True)
+
+    batch_wall_s = round(time.time() - batch_t0, 1)
+    ccu_e2e_est = round((batch_wall_s / 3600.0) * float(args.ccu_rate), 4)
+    has_errors = any(r.get("status") == "error" for r in summary_results)
+
+    # Save & upload manifest + Mutafoq import links + DONE flag
     links_txt = preview_dir / "mutafoq_import_links.txt"
     links_txt.write_text("\n".join(import_links) if import_links else "No completed uploads.", encoding="utf-8")
     summary = {
+        "version": "V4.3",
         "drive_folder_id": folder_id,
         "outputs_folder_id": out_folder_id,
         "outputs_folder_url": f"https://drive.google.com/drive/folders/{out_folder_id}",
         "teacher_slug": args.teacher_slug,
+        "batch_wall_sec": batch_wall_s,
+        "ccu_rate_per_hr": float(args.ccu_rate),
+        "ccu_e2e_est": ccu_e2e_est,
         "standalone_intro": str(intro_path) if intro_path else None,
         "merged_full_lecture": merged_info,
+        "runs_history": hist_info,
         "results": summary_results,
     }
     summary_path = preview_dir / "colab_batch_summary.json"
@@ -714,10 +885,34 @@ def main() -> None:
     _upload_verified(service, links_txt, out_folder_id, replace_existing=True)
     _upload_verified(service, summary_path, out_folder_id, replace_existing=True)
 
-    print(f"\n[COLAB-BATCH] DONE! Drive outputs: https://drive.google.com/drive/folders/{out_folder_id}")
+    flag_name = "DONE_WITH_ERRORS.txt" if has_errors else "DONE.txt"
+    flag_lines = [
+        f"STATUS: {'DONE_WITH_ERRORS' if has_errors else 'ALL_DONE'}",
+        f"VERSION: V4.3 | TEACHER: {args.teacher_slug}",
+        f"BATCH_WALL: {batch_wall_s:.1f}s ({batch_wall_s/60:.1f} min) | CCU_E2E_EST: {ccu_e2e_est} @ {args.ccu_rate}/hr",
+        f"OUTPUTS: https://drive.google.com/drive/folders/{out_folder_id}",
+        "",
+        "--- PARTS ---",
+    ]
+    for sr in summary_results:
+        clip_warn = " [WARN: cam_edge_clipped]" if sr.get("cam_edge_clipped") else ""
+        flag_lines.append(
+            f"- {sr.get('id', sr.get('group'))}: {sr.get('status')} | {sr.get('render_sec', '-')}s | cuda_ok={sr.get('cuda_ok', '-')} | qa_pass={sr.get('qa_pass', '-')}{clip_warn}"
+        )
+    if merged_info:
+        flag_lines.extend(["", f"FULL_LECTURE ({merged_info['duration_sec']/60:.1f}m, {merged_info['size_mb']} MB): {merged_info['url']}"])
+    if hist_info:
+        flag_lines.extend(["", f"RUNS_HISTORY ({hist_info['rows']} rows): {hist_info['md_url']}"])
+    flag_path = preview_dir / flag_name
+    flag_path.write_text("\n".join(flag_lines) + "\n", encoding="utf-8")
+    _upload_verified(service, flag_path, out_folder_id, replace_existing=True)
+
+    print(f"\n[COLAB-BATCH] {flag_name}! Wall={batch_wall_s/60:.1f}m | CCU≈{ccu_e2e_est} | Drive outputs: https://drive.google.com/drive/folders/{out_folder_id}")
     if import_links:
         print("\n=== MUTAFOQ IMPORT LINKS ===")
         print("\n".join(import_links))
+    if has_errors:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
