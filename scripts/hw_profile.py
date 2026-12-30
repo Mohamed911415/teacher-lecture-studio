@@ -56,17 +56,25 @@ def detect_hw_profile() -> Dict[str, Any]:
     has_transpose_cuda = _probe_ffmpeg_filter("transpose_cuda")
 
     if is_colab or (os.name != "nt" and nv["vram_gb"] >= 10.0 and cpu_count <= 4):
+        gpu_u = nv["gpu_name"].upper()
+        if "L4" in gpu_u:
+            hw_tier = "l4"
+        elif is_colab and cpu_count >= 6:
+            hw_tier = "t4_highram"
+        else:
+            hw_tier = "t4_std"
         return {
             "profile_name": "colab_t4",
+            "hw_tier": hw_tier,
             "is_colab": is_colab,
             "cpu_count": cpu_count,
             "gpu_name": nv["gpu_name"],
             "vram_gb": nv["vram_gb"],
             "driver_major": nv["driver_major"],
-            "cuda_workers": 2,
-            "df_workers": 2,
-            "chrome_workers": 2,
-            "cpu_fallback_sem": 1,
+            "cuda_workers": min(4, max(2, cpu_count // 2)),
+            "df_workers": min(4, max(2, cpu_count)),
+            "chrome_workers": min(4, max(2, cpu_count)),
+            "cpu_fallback_sem": min(2, max(1, cpu_count // 4)),
             "whisper_compute_type": "float16",
             "whisper_batch_size": 16,
             "h264_bf": 2,
@@ -76,6 +84,7 @@ def detect_hw_profile() -> Dict[str, Any]:
 
     return {
         "profile_name": "local_4gb",
+        "hw_tier": "local",
         "is_colab": False,
         "cpu_count": cpu_count,
         "gpu_name": nv["gpu_name"],
