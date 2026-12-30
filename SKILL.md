@@ -1,9 +1,9 @@
 ---
 name: teacher-lecture-studio
-description: Automated end-to-end editing skill (V4.1 Cross-Platform Windows + Linux/Colab) for full-length (30–90 min) teacher tablet/iPad explanation lectures (1920x1080, 16:9). Pure Zero-Copy CUDA compositing (NVDEC cuvid crop → scale_cuda → transpose_cuda → overlay_cuda → masked GPU progress bar → h264_nvenc p2 -bf 2, W=4), SNR-gated 1-pass Broadcast Audio (-14 LUFS / -2.6 dBTP pre-AAC headroom, 4x parallel DFN3 when noisy), constant-fps CUDA motion scan, Phase 1 4-way DAG with anti-hallucination Batched GPU Whisper + Gemini 3.5 Flash-Lite micro-chapters, Thmanyah Serif Display + Sans bidi-safe overlays, polished intro + Lower-Third, Google Colab Free T4 zero-bandwidth streaming batch mode (`colab/colab_batch.py`), and smart folder scanner / auto-batch mode.
+description: Automated end-to-end editing skill (V4.2 Lean — GTX 1650 + Google Colab Free T4) for full-length (30–90 min) teacher tablet/iPad explanation lectures (1920x1080, 16:9). Auto-tuned `hw_profile.py` (local_4gb & colab_t4), Pure Zero-Copy CUDA compositing (NVDEC cuvid crop → scale_cuda(bgr0→yuv420p) → transpose_cuda (or tiny-cam CPU fallback on FFmpeg 7.1) → overlay_cuda → masked GPU progress bar → h264_nvenc p2 -bf 2), SNR-gated 1-pass Broadcast Audio (-14 LUFS / -2.6 dBTP pre-AAC headroom), streaming silence floor, Pillow 2ms progress bars, cuDNN 9 + LD_LIBRARY_PATH + float16 Whisper on T4, and 100% Drive API v3 zero-bandwidth Colab batching (`colab/colab_batch.py`).
 ---
 
-# Teacher Lecture Studio (V4.1 — Cross-Platform CUDA + Colab T4)
+# Teacher Lecture Studio (V4.2 Lean — GTX 1650 + Colab Free T4)
 
 Repeatable, ultra-fast, multi-teacher post-production pipeline for **full 30–90 minute tablet explanation lectures** (`1920×1080`, `16:9`).
 
@@ -27,9 +27,8 @@ Repeatable, ultra-fast, multi-teacher post-production pipeline for **full 30–9
     - When linear headroom fits (`TP <= -2.0 dBTP`), folds exact scalar gain directly inside streaming `splice_pcm_edl()` (zero extra WAV pass!).
   - **V4 Pure Zero-Copy CUDA Compositor (`scripts/edit_lecture.py`):**
     - **Phase 1 4-way DAG:** `[SNR-Gated 1-Pass Audio ‖ Constant-FPS CUDA Motion Scan ‖ Intro 1.10× + Lower-Third ‖ Overlapped GPU Whisper]` run concurrently.
-    - **Zero-Copy GPU Pipeline (`W=4` parallel workers):** NVDEC `hevc_cuvid -crop` / `h264_cuvid -crop` → `scale_cuda(bgr0→yuv420p)` → `transpose_cuda=clock` (if `rotate_cw=90`) → `overlay_cuda` (punched-out `yuva420p` frame PNG on `yuv420p` `#F3F0E3` CUDA canvas) → sliding GPU progress bar → **`h264_nvenc -preset p2 -cq 28 -bf 2`** (~30% smaller output for streaming/LMS import; NO `-pix_fmt yuv420p` on output!). Auto-falls back per-segment to CPU `YUV420p` if any CUDA filter fails.
-    - **Cross-Platform (Windows + Linux/Colab):** OS-aware binary/font resolvers (`DEEPFILTER_BIN`, `CHROME_BIN`, `THMANYAH_FONT_ROOT`, `WHISPER_PY`) + relative teacher config path resolution + Chromium `--no-sandbox` on Linux.
-    - **Google Colab Free T4 Cloud Factory (`colab/`):** `colab/colab_batch.py` + `colab/Teacher_Lecture_Studio_Colab.ipynb` stream raw camera chunks one FAT32 split group at a time directly from Google Drive (0 MB home internet bandwidth), save compact MP4s + QA grids to Drive, delete raw chunks immediately, and emit `mutafoq_import_links.txt`.
+    - **Zero-Copy GPU Pipeline (`hw_profile.py` auto-tunes `W=4` local / `W=2` Colab T4):** NVDEC `hevc_cuvid -crop` / `h264_cuvid -crop` → `scale_cuda(bgr0→yuv420p)` → `transpose_cuda=clock` (or tiny pre-scaled cam CPU rotate fallback on FFmpeg `n7.1`) → `overlay_cuda` (punched-out `yuva420p` frame PNG on `yuv420p` `#F3F0E3` CUDA canvas) → sliding GPU progress bar (`Pillow` 2ms sprites) → **`h264_nvenc -preset p2 -cq 28 -bf 2`** (NO `-pix_fmt yuv420p` on output!). Auto-falls back per-segment to CPU `YUV420p` (semaphore-capped to `1` on 2-vCPU Colab!).
+    - **Google Colab Free T4 Cloud Factory (`colab/`):** 100% Drive API v3 (NO `drive.mount` FUSE!) with single OAuth prompt, driver-matched pinned BtbN FFmpeg (`n7.1`/`n8.0`/`master`), `google-chrome-stable.deb` (no Ubuntu 22.04 Snap stub), pinned `cuDNN 9 + LD_LIBRARY_PATH + float16 bsz=16` Whisper, fail-loud Cell 1 preflight gate, verified MD5+size resumable uploads, and instant `mutafoq_import_links.txt`.
     - **Stage 6 overlapped AAC encode + `-vn` loudness QA** run in parallel with video rendering, finishing with a pure `-c:v copy -c:a copy` mux!
     - **Constant-fps CUDA motion scan (`analyze_tablet_motion`):** `-hwaccel cuda` + `scale_cuda=320:180:format=nv12,hwdownload,format=nv12,fps=2.0,format=gray` with proportional NumPy crop (NO variable-GOP `-skip_frame nokey` drift — 100% exact timestamps!).
     - **Full-screen intro video:** default **`--intro-rotate-cw 0`**, `1.10×` crop + subtle contrast grade + 6s `intro_lower_third.png` (`Thmanyah Serif Display`).
@@ -45,8 +44,8 @@ Repeatable, ultra-fast, multi-teacher post-production pipeline for **full 30–9
 Canon DSLR cameras split recordings above 4 GB into sequential `.MOV` chunks (`MVI_0117.MOV`, `MVI_0118.MOV`, `MVI_0119.MOV`...) and often have a short standalone intro clip (e.g. `MVI_0116.MOV`). Always verify duration/sync match via Dual-Gate sync before batching; `folder_batch.py` detects standalone intros automatically.
 
 ## Encoding Profiles (`--profile`)
-- **`fast-h264-gpu` *(DEFAULT)*:** Pure Zero-Copy CUDA + `h264_nvenc -preset p1 -cq 28 -bf 0` (auto-falls back to `fast-h264-qsv` → `compat-cpu` via 2-frame preflight probe; requires NVIDIA driver `610.00+` on FFmpeg 9.1).
-- **`upload-gpu`:** Pure Zero-Copy CUDA + `hevc_nvenc -tag:v hvc1` (smaller archive/upload size; falls back to `upload-qsv` → `tiny-archive`).
+- **`fast-h264-gpu` *(DEFAULT)*:** Pure Zero-Copy CUDA + `h264_nvenc -preset p2 -cq 28 -bf 2` (auto-falls back to `fast-h264-qsv` → `compat-cpu` via 2-frame preflight probe; driver-matched BtbN FFmpeg recommended on Colab `535`/`550` drivers).
+- **`upload-gpu`:** Pure Zero-Copy CUDA + `hevc_nvenc -preset p3 -cq 27 -tag:v hvc1` (`-bf 0` on Volta GTX 1650 TU117, `-bf 2` on Turing Colab T4 via `hw_profile.py`).
 - **`fast-h264-qsv`:** `h264_qsv` (Intel UHD hardware H.264, `nv12`, `-global_quality 25`).
 - **`upload-qsv`:** `hevc_qsv -tag:v hvc1` (Intel UHD hardware HEVC, `-global_quality 31`).
 - **`compat-cpu`:** `libx264 -crf 23 -preset medium -pix_fmt yuv420p`.

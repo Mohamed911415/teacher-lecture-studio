@@ -235,7 +235,9 @@ def _chrome_shot(
     if transparent:
         cmd.append("--default-background-color=00000000")
     cmd.extend([f"--screenshot={png_path}", html_path.as_uri()])
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    res = subprocess.run(cmd, check=False, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if res.returncode != 0 or not png_path.exists():
+        raise RuntimeError(f"Chrome screenshot failed (rc={res.returncode}) for {png_path.name}: {(res.stderr or res.stdout)[-400:]}")
 
 
 def _chapters_list_html(
@@ -573,6 +575,7 @@ def render_assets(
     chapters: Optional[List[Dict[str, Any]]] = None,
     chrome_exe: str = "",
     render_intro_outro: bool = True,
+    max_workers: Optional[int] = None,
 ) -> Dict[str, Any]:
     chrome_exe = chrome_exe or resolve_chrome()
     if not chrome_exe or not pathlib.Path(chrome_exe).exists():
@@ -620,21 +623,30 @@ def render_assets(
         _chrome_shot(h_txt, h_path, p_path, transparent=True, chrome_exe=chrome_exe)
         return p_path
 
-    # Render frames + GPU progress-bar sprites + intro lower-third in parallel via Chrome!
+    # Render progress-bar sprites via Pillow (2 ms, 0 Chromium instances!) with Chrome fallback
     extra_jobs: List[Tuple[str, str, pathlib.Path, pathlib.Path, bool, int, int]] = []
     pw_e = max(2, (int(prog_rail["w"]) // 2) * 2)
     ph_e = max(2, (int(prog_rail["h"]) // 2) * 2)
     p_col = _esc(prog_rail.get("color", "#70D8C5"))
-    extra_jobs.append((
-        "pbar_fill",
-        f'<!doctype html><html><head><meta charset="utf-8"><style>*{{margin:0;padding:0;}}html,body{{width:{pw_e}px;height:{ph_e}px;background:{p_col};overflow:hidden;}}</style></head><body></body></html>',
-        out_dir / "pbar_fill.html", out_dir / "pbar_fill.png", False, pw_e, ph_e,
-    ))
-    extra_jobs.append((
-        "pbar_cover",
-        f'<!doctype html><html><head><meta charset="utf-8"><style>*{{margin:0;padding:0;}}html,body{{width:{pw_e}px;height:{ph_e}px;background:#4A4535;overflow:hidden;}}</style></head><body></body></html>',
-        out_dir / "pbar_cover.html", out_dir / "pbar_cover.png", False, pw_e, ph_e,
-    ))
+    pillow_pbar: Dict[str, pathlib.Path] = {}
+    try:
+        from PIL import Image as _PILImage
+
+        for nm, hx in (("pbar_fill", str(prog_rail.get("color", "#70D8C5"))), ("pbar_cover", "#4A4535")):
+            out_p = out_dir / f"{nm}.png"
+            _PILImage.new("RGB", (pw_e, ph_e), hx).save(out_p, format="PNG")
+            pillow_pbar[nm] = out_p
+    except Exception:
+        extra_jobs.append((
+            "pbar_fill",
+            f'<!doctype html><html><head><meta charset="utf-8"><style>*{{margin:0;padding:0;}}html,body{{width:{pw_e}px;height:{ph_e}px;background:{p_col};overflow:hidden;}}</style></head><body></body></html>',
+            out_dir / "pbar_fill.html", out_dir / "pbar_fill.png", False, pw_e, ph_e,
+        ))
+        extra_jobs.append((
+            "pbar_cover",
+            f'<!doctype html><html><head><meta charset="utf-8"><style>*{{margin:0;padding:0;}}html,body{{width:{pw_e}px;height:{ph_e}px;background:#4A4535;overflow:hidden;}}</style></head><body></body></html>',
+            out_dir / "pbar_cover.html", out_dir / "pbar_cover.png", False, pw_e, ph_e,
+        ))
     # Intro Lower-Third Nameplate (shown cleanly at 00:02-00:08 on real intro video!)
     teacher_nm = _esc(cfg.get("teacher_name", ""))
     subj_nm = _esc(cfg.get("subject", ""))
@@ -742,7 +754,9 @@ def render_assets(
         "has_thmanyah": has_thmanyah,
     }
 
-    with ThreadPoolExecutor(max_workers=4) as ex:
+    result.update(pillow_pbar)
+    workers = min(max_workers or 4, max(1, os.cpu_count() or 2))
+    with ThreadPoolExecutor(max_workers=workers) as ex:
         futs = [ex.submit(_run_job, j) for j in frame_jobs]
         e_futs = {
             name: ex.submit(_chrome_shot, h_txt, h_p, p_p, ew, eh, trans, chrome_exe)

@@ -11,7 +11,9 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -43,6 +45,7 @@ from audio_pipeline import (
     splice_pcm_edl,
     split_edl_on_chapters,
 )
+from hw_profile import detect_hw_profile
 from render_overlays import CANVAS_H, CANVAS_W, CHROME_DEFAULT, render_assets, resolve_chrome
 from transcript_context import (
     analyze_segments_and_write_outputs,
@@ -55,17 +58,21 @@ BATCH_SIZE = 1
 
 
 def _resolve_config_paths(cfg: Dict[str, Any], cfg_path: pathlib.Path) -> Dict[str, Any]:
-    """Resolve relative logo/plate/cover paths against the teacher config JSON directory."""
+    """Resolve relative (and stale Windows-absolute paths on POSIX) against config JSON directory."""
     base_dir = cfg_path.resolve().parent
 
     def _fix(val: Any) -> Any:
         if not val or not isinstance(val, str):
             return val
+        if os.name != "nt" and re.match(r"^[A-Za-z]:[\\/]", val):
+            cand_win = (base_dir / pathlib.PureWindowsPath(val).name).resolve()
+            if cand_win.exists():
+                return str(cand_win)
+            return val
         p = pathlib.Path(val)
         if p.is_absolute():
             return val
-        cand = (base_dir / p).resolve()
-        return str(cand)
+        return str((base_dir / p).resolve())
 
     if cfg.get("logo_path"):
         cfg["logo_path"] = _fix(cfg["logo_path"])
@@ -77,7 +84,14 @@ def _resolve_config_paths(cfg: Dict[str, Any], cfg_path: pathlib.Path) -> Dict[s
     return cfg
 
 
-def _video_codec_args(profile: str, fps: int, gop: int, for_cuda_zero_copy: bool = False) -> Tuple[List[str], str]:
+def _video_codec_args(
+    profile: str,
+    fps: int,
+    gop: int,
+    for_cuda_zero_copy: bool = False,
+    h264_bf: int = 2,
+    hevc_bf: int = 0,
+) -> Tuple[List[str], str]:
     """Return (ffmpeg_video_args, fallback_profile_name).
     When for_cuda_zero_copy=True, omit -pix_fmt so FFmpeg never inserts an implicit hwdownload!"""
     pix_nv = [] if for_cuda_zero_copy else ["-pix_fmt", "yuv420p"]
@@ -85,7 +99,7 @@ def _video_codec_args(profile: str, fps: int, gop: int, for_cuda_zero_copy: bool
         return [
             "-c:v", "h264_nvenc", "-preset", "p2",
             "-rc", "vbr", "-cq", "28", "-b:v", "0", "-maxrate", "4M", "-bufsize", "8M",
-            "-bf", "2", "-g", str(gop), *pix_nv, "-r", str(fps), "-fps_mode", "cfr",
+            "-bf", str(h264_bf), "-g", str(gop), *pix_nv, "-r", str(fps), "-fps_mode", "cfr",
             "-video_track_timescale", "90000",
         ], "fast-h264-qsv"
     if profile == "fast-h264-qsv":
@@ -95,10 +109,11 @@ def _video_codec_args(profile: str, fps: int, gop: int, for_cuda_zero_copy: bool
             "-video_track_timescale", "90000",
         ], "compat-cpu"
     if profile == "upload-gpu":
+        bf_args = ["-bf", str(hevc_bf)] if hevc_bf > 0 else ["-bf", "0"]
         return [
             "-c:v", "hevc_nvenc", "-preset", "p3",
             "-rc", "vbr", "-cq", "27", "-b:v", "0", "-maxrate", "3M", "-bufsize", "6M",
-            "-tag:v", "hvc1", "-g", str(gop), *pix_nv, "-r", str(fps), "-fps_mode", "cfr",
+            *bf_args, "-tag:v", "hvc1", "-g", str(gop), *pix_nv, "-r", str(fps), "-fps_mode", "cfr",
             "-video_track_timescale", "90000",
         ], "upload-qsv"
     if profile == "upload-qsv":
@@ -131,17 +146,23 @@ def _is_encoder_open_error(stderr: str) -> bool:
     return any(m.lower() in (stderr or "").lower() for m in markers)
 
 
-def _select_working_profile(profile: str, fps: int, gop: int) -> Tuple[str, List[str], List[str]]:
+def _select_working_profile(
+    profile: str,
+    fps: int,
+    gop: int,
+    h264_bf: int = 2,
+    hevc_bf: int = 0,
+) -> Tuple[str, List[str], List[str]]:
     """Probe once upfront; returns (profile_used, cpu_codec_args, cuda_codec_args)."""
     cur = profile
     while True:
-        cpu_args, fb = _video_codec_args(cur, fps, gop, for_cuda_zero_copy=False)
+        cpu_args, fb = _video_codec_args(cur, fps, gop, for_cuda_zero_copy=False, h264_bf=h264_bf, hevc_bf=hevc_bf)
         res = run_cmd([
             "ffmpeg", "-hide_banner", "-f", "lavfi", "-i", f"color=c=black:s=640x360:r={fps}",
             "-frames:v", "2", *cpu_args, "-an", "-f", "null", "-",
         ], check=False)
         if res.returncode == 0:
-            cuda_args, _ = _video_codec_args(cur, fps, gop, for_cuda_zero_copy=True)
+            cuda_args, _ = _video_codec_args(cur, fps, gop, for_cuda_zero_copy=True, h264_bf=h264_bf, hevc_bf=hevc_bf)
             return cur, cpu_args, cuda_args
         if fb and _is_encoder_open_error(res.stderr):
             print(f"[WARN] Encoder '{cur}' unavailable; switching to '{fb}'.")
@@ -166,9 +187,15 @@ def _rotate_expr(crop_cfg: Dict[str, Any]) -> str:
     return {90: "transpose=1,", 180: "hflip,vflip,", 270: "transpose=2,"}.get(rot, "")
 
 
-def _rotate_cuda_expr(crop_cfg: Dict[str, Any]) -> str:
+def _rotate_cam_cuda_or_tiny_cpu(crop_cfg: Dict[str, Any], has_transpose_cuda: bool) -> str:
     rot = int(crop_cfg.get("rotate_cw", 0) or 0) % 360
-    return {90: ",transpose_cuda=clock", 180: ",transpose_cuda=reversal", 270: ",transpose_cuda=cclock"}.get(rot, "")
+    if rot == 0:
+        return ""
+    if has_transpose_cuda:
+        return {90: ",transpose_cuda=clock", 180: ",transpose_cuda=reversal", 270: ",transpose_cuda=cclock"}.get(rot, "")
+    # FFmpeg 7.1 fallback (Colab driver 535/550): rotate ONLY the tiny pre-scaled cam box on CPU!
+    cpu_rot = {90: "transpose=1", 180: "hflip,vflip", 270: "transpose=2"}.get(rot, "")
+    return f",hwdownload,format=yuv420p,{cpu_rot},hwupload_cuda" if cpu_rot else ""
 
 
 def _validate_crop(crop_cfg: Dict[str, Any], info: Dict[str, Any], label: str) -> None:
@@ -290,12 +317,21 @@ def _concat_cam_parts(cam_paths: List[str], work_dir: pathlib.Path) -> str:
         return cam_paths[0]
     list_file = work_dir / "cam_parts_concat.txt"
     lines = []
+    total_bytes = 0
     for p in cam_paths:
         pp = pathlib.Path(p).resolve()
         if not pp.exists():
             raise FileNotFoundError(f"Camera part missing: {pp}")
+        total_bytes += pp.stat().st_size
         lines.append(f"file '{pp.as_posix()}'")
     list_file.write_text("\n".join(lines), encoding="utf-8")
+    free_bytes = shutil.disk_usage(work_dir).free
+    if free_bytes < int(2.2 * total_bytes):
+        print(
+            f"[WARN] Low scratch disk ({free_bytes / 1e9:.1f} GB free vs {total_bytes / 1e9:.1f} GB cam splits) — "
+            "using virtual concat demuxer to avoid duplicating raw .MOVs!"
+        )
+        return str(list_file)
     merged = work_dir / "cam_merged.mov"
     print(f"[0/7] Losslessly stitching {len(cam_paths)} camera parts -> {merged.name}...")
     run_cmd(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(list_file), "-c", "copy", str(merged)])
@@ -465,6 +501,7 @@ def _render_segment_cuda_v4(
     total_video_dur: float,
     cuda_codec_args: List[str],
     work_dir: pathlib.Path,
+    has_transpose_cuda: bool = True,
 ) -> bool:
     """100% Pure Zero-Copy CUDA VRAM compositor (NVDEC cuvid -crop -> scale_cuda -> transpose_cuda ->
     overlay_cuda -> masked GPU progress bar -> NVENC p1!). Returns True on success, False to trigger fallback."""
@@ -517,12 +554,13 @@ def _render_segment_cuda_v4(
             cam_crop_cfg, cam_vinfo["width"], cam_vinfo["height"], cam_box["w"], cam_box["h"], mode="fill"
         )
         cam_dur = max(0.2, ((tab_e - offset_sec) / drift_ratio) - cam_raw_start + 0.6)
+        cam_in_fmt = ["-f", "concat", "-safe", "0"] if str(cam_path).lower().endswith(".txt") else []
         cmd.extend([
             "-hwaccel", "cuda", "-hwaccel_device", "gpu", "-hwaccel_output_format", "cuda",
             "-c:v", cam_dec, "-crop", cam_crop_str,
-            "-ss", f"{cam_raw_start:.3f}", "-t", f"{cam_dur:.3f}", "-i", cam_path,
+            *cam_in_fmt, "-ss", f"{cam_raw_start:.3f}", "-t", f"{cam_dur:.3f}", "-i", cam_path,
         ])
-        rot_c = _rotate_cuda_expr(cam_crop_cfg)
+        rot_c = _rotate_cam_cuda_or_tiny_cpu(cam_crop_cfg, has_transpose_cuda)
         drift_pts = f"setpts=(PTS-STARTPTS)*{drift_ratio:.7f}" if abs(drift_ratio - 1.0) > 1e-6 else "setpts=PTS-STARTPTS"
         fc.append(f"[{next_idx}:v]{drift_pts},scale_cuda={cam_sw}:{cam_sh}:format=bgr0,scale_cuda={cam_sw}:{cam_sh}:format=yuv420p{rot_c}[cam]")
         next_idx += 1
@@ -601,7 +639,8 @@ def _render_segment_cpu_fallback(
     if not tablet_only:
         cam_seek = max(0.0, cam_raw_start)
         cam_dur = max(0.2, ((tab_e - offset_sec) / drift_ratio) - cam_seek + 0.6)
-        cmd.extend(["-ss", f"{cam_seek:.3f}", "-t", f"{cam_dur:.3f}", "-i", cam_path])
+        cam_in_fmt = ["-f", "concat", "-safe", "0"] if str(cam_path).lower().endswith(".txt") else []
+        cmd.extend([*cam_in_fmt, "-ss", f"{cam_seek:.3f}", "-t", f"{cam_dur:.3f}", "-i", cam_path])
         cam_pad = f"tpad=start_duration={abs(cam_raw_start):.4f}:start_mode=clone," if cam_raw_start < -0.005 else ""
         drift_pts = f"setpts=(PTS-STARTPTS)*{drift_ratio:.7f}," if abs(drift_ratio - 1.0) > 1e-6 else "setpts=PTS-STARTPTS,"
         if spd > 1.01:
@@ -733,15 +772,21 @@ def main() -> None:
 
     try:
         ts = time.time()
+        hw = detect_hw_profile()
         cam_path = ""
         cam_probe = None
         cam_vinfo = None
         cam_dur_full = 0.0
         if not tablet_only:
             cam_path = _concat_cam_parts(args.cam, work)
-            cam_probe = probe_media(cam_path)
-            cam_vinfo = get_video_stream_info(cam_probe)
-            cam_dur_full = get_duration(cam_probe)
+            if str(cam_path).lower().endswith(".txt"):
+                cam_probe = probe_media(args.cam[0])
+                cam_vinfo = get_video_stream_info(cam_probe)
+                cam_dur_full = sum(get_duration(probe_media(p)) for p in args.cam)
+            else:
+                cam_probe = probe_media(cam_path)
+                cam_vinfo = get_video_stream_info(cam_probe)
+                cam_dur_full = get_duration(cam_probe)
             _validate_crop(cfg.get("cam_crop", {}), cam_vinfo, "cam")
 
         tab_probe = probe_media(args.tablet)
@@ -751,13 +796,18 @@ def main() -> None:
             raw_tab_dur = min(raw_tab_dur, args.preview)
         _validate_crop(cfg.get("tablet_crop", {}), tab_vinfo, "tablet")
 
-        used_profile, cpu_codec_args, cuda_codec_args = _select_working_profile(req_profile, fps, gop)
+        used_profile, cpu_codec_args, cuda_codec_args = _select_working_profile(
+            req_profile, fps, gop, h264_bf=hw["h264_bf"], hevc_bf=hw["hevc_bf"]
+        )
         use_cuda_pipe = used_profile in ("fast-h264-gpu", "upload-gpu")
         out_pix_fmt = "nv12" if "qsv" in used_profile else "yuv420p"
         tab_dec = _cuvid_decoder(_video_codec_name(tab_probe)) if use_cuda_pipe else None
         cam_dec = _cuvid_decoder(_video_codec_name(cam_probe)) if (use_cuda_pipe and cam_probe) else None
         timings["stage1_probe"] = round(time.time() - ts, 2)
-        print(f"[1/7] Dur: {raw_tab_dur:.2f}s | Encoder: {used_profile} (CUDA zero-copy: {bool(tab_dec)}) | {timings['stage1_probe']}s")
+        print(
+            f"[1/7] Dur: {raw_tab_dur:.2f}s | HW: {hw['profile_name']} ({hw['cpu_count']} vCPU, transpose_cuda={hw['has_transpose_cuda']}) "
+            f"| Encoder: {used_profile} (CUDA zero-copy: {bool(tab_dec)}) | {timings['stage1_probe']}s"
+        )
 
         # 2. Windowed Fast Dual-Gate Sync (~3s!)
         ts = time.time()
@@ -814,6 +864,7 @@ def main() -> None:
             return fused_align_and_broadcast(
                 chosen_src, work / "master_dyn_48k.wav", sync_info, chosen_label, raw_tab_dur, chosen_snr, work,
                 skip_denoise=args.skip_denoise, force_denoise=args.force_denoise, reverb_rescue=args.reverb_rescue,
+                df_workers=hw["df_workers"],
             )
 
         def _motion_task():
@@ -839,7 +890,10 @@ def main() -> None:
             # Extract clean 16k WAV (fast!) and run anti-hallucination Batched GPU Whisper right now!
             extract_mono_wav(chosen_src, raw_whisper_src_wav, sr=16000, max_sec=(raw_tab_dur + 5.0 if chosen_label == "cam" else raw_tab_dur))
             prompt_hint = f"{cfg.get('teacher_name','')} {cfg.get('subject','')} {args.lesson_title} noun verb adjective vocabulary expressions prefixes suffixes exercises"
-            return run_local_whisper(raw_whisper_src_wav, work / "_wh", "body", prompt=prompt_hint)
+            return run_local_whisper(
+                raw_whisper_src_wav, work / "_wh", "body", prompt=prompt_hint,
+                compute_type=hw["whisper_compute_type"], batch_size=hw["whisper_batch_size"],
+            )
 
         print("[4/7] Phase 1 DAG (SNR-Gated 1-Pass Audio || GOP Motion || Intro+LT || Overlapped GPU Whisper)...")
         with ThreadPoolExecutor(max_workers=4) as ex:
@@ -945,6 +999,7 @@ def main() -> None:
             cfg, args.lesson_title, args.lesson_meta, work / "ov",
             tablet_only=tablet_only, pdf_warm=pdf_warm, chapters=active_chapters,
             render_intro_outro=((intro_sec > 0 and not use_intro_video) or outro_sec > 0),
+            max_workers=hw["chrome_workers"],
         )
         timings["stage5_overlays"] = round(time.time() - ts, 2)
 
@@ -964,7 +1019,8 @@ def main() -> None:
         aac_thread = threading.Thread(target=_aac_and_loudness_worker, daemon=True)
         aac_thread.start()
 
-        n_workers = 4 if use_cuda_pipe else 2
+        n_workers = hw["cuda_workers"] if use_cuda_pipe else hw["cpu_fallback_sem"]
+        cpu_fb_sem = threading.Semaphore(hw["cpu_fallback_sem"])
         print(f"[6/7] Pure Zero-Copy CUDA compositing ({len(edl)} segs, W={n_workers}, cuvid={tab_dec}/{cam_dec}) + overlapped AAC/QA...")
         v_parts: List[pathlib.Path] = []
         if use_intro_video and intro_v_real is not None:
@@ -993,18 +1049,20 @@ def main() -> None:
                     tablet_only, cfg.get("tablet_crop", {}), cfg.get("cam_crop", {}),
                     assets, fps, sync_info["offset_start_sec"], sync_info["drift_ratio"],
                     start_cur, total_video_dur, cuda_codec_args, work,
+                    has_transpose_cuda=hw["has_transpose_cuda"],
                 )
                 if ok:
                     return seg_mp4
                 with fb_lock:
                     cuda_fallbacks += 1
                 print(f"      [WARN] CUDA fallback -> CPU YUV420p on seg {idx}")
-            _render_segment_cpu_fallback(
-                seg, idx, seg_mp4, args.tablet, cam_path,
-                tablet_only, pdf_warm, cfg.get("tablet_crop", {}), cfg.get("cam_crop", {}),
-                assets, fps, sync_info["offset_start_sec"], sync_info["drift_ratio"],
-                start_cur, total_video_dur, cpu_codec_args, out_pix_fmt, work,
-            )
+            with cpu_fb_sem:
+                _render_segment_cpu_fallback(
+                    seg, idx, seg_mp4, args.tablet, cam_path,
+                    tablet_only, pdf_warm, cfg.get("tablet_crop", {}), cfg.get("cam_crop", {}),
+                    assets, fps, sync_info["offset_start_sec"], sync_info["drift_ratio"],
+                    start_cur, total_video_dur, cpu_codec_args, out_pix_fmt, work,
+                )
             return seg_mp4
 
         with ThreadPoolExecutor(max_workers=min(n_workers, max(1, len(seg_jobs)))) as ex:
@@ -1067,7 +1125,8 @@ def main() -> None:
         tr_info_pub = {k: v for k, v in tr_info.items() if k != "chapters"} if (tr_info and "chapters" in tr_info) else tr_info
 
         report = {
-            "version": "V4",
+            "version": "V4.2",
+            "hw_profile": hw["profile_name"],
             "output": str(out_mp4),
             "profile_requested": req_profile,
             "profile_used": used_profile,

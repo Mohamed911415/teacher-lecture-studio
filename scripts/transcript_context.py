@@ -10,6 +10,7 @@ import os
 import pathlib
 import re
 import shutil
+import site
 import subprocess
 import sys
 import urllib.error
@@ -95,6 +96,37 @@ def _load_gemini_api_key() -> str:
     return ""
 
 
+def _linux_cuda_ld_library_path() -> str:
+    """Locate pip-installed nvidia/cudnn/lib & nvidia/cublas/lib directories on Linux."""
+    if os.name == "nt":
+        return ""
+    roots: List[pathlib.Path] = [pathlib.Path(sys.prefix)]
+    try:
+        roots.extend(pathlib.Path(p) for p in site.getsitepackages())
+    except Exception:
+        pass
+    try:
+        usp = site.getusersitepackages()
+        if usp:
+            roots.append(pathlib.Path(usp))
+    except Exception:
+        pass
+    found: List[str] = []
+    seen = set()
+    for r in roots:
+        for base in (r, r / "lib", *r.glob("lib/python*/site-packages")):
+            nv = base / "nvidia"
+            if not nv.exists():
+                continue
+            for sub in nv.glob("*/lib"):
+                if sub.is_dir():
+                    sp = str(sub.resolve())
+                    if sp not in seen:
+                        seen.add(sp)
+                        found.append(sp)
+    return ":".join(found)
+
+
 def run_local_whisper(
     audio_path: pathlib.Path,
     out_dir: pathlib.Path,
@@ -102,6 +134,8 @@ def run_local_whisper(
     prompt: str = "",
     model_name: str = "large-v3-turbo",
     device: str = "auto",
+    compute_type: str = "",
+    batch_size: int = 0,
 ) -> Dict[str, Any]:
     """Run faster-whisper inside an isolated venv on Windows or current Python on Linux/Colab (fail-open)."""
     whisper_py = _resolve_whisper_py()
@@ -137,13 +171,23 @@ if os.name == "nt":
 import ctranslate2, numpy as np
 from faster_whisper import WhisperModel
 
-audio_path, out_json, model_name, req_dev, prompt = sys.argv[1:6]
-ffmpeg_bin = shutil.which("ffmpeg") or r"D:\gemini\tools\ffmpeg\bin\ffmpeg.exe"
-raw = subprocess.check_output(
-    [ffmpeg_bin, "-nostdin", "-threads", "0", "-i", audio_path, "-f", "f32le", "-ac", "1", "-ar", "16000", "-"],
-    stderr=subprocess.DEVNULL,
-)
-audio = np.frombuffer(raw, np.float32)
+audio_path, out_json, model_name, req_dev, prompt, req_ctype, req_bsz = sys.argv[1:8]
+req_bsz_i = int(req_bsz or "0")
+audio = None
+try:
+    import soundfile as sf
+    sinfo = sf.info(audio_path)
+    if int(sinfo.samplerate) == 16000 and int(sinfo.channels) == 1:
+        audio, _ = sf.read(audio_path, dtype="float32")
+except Exception:
+    audio = None
+if audio is None:
+    ffmpeg_bin = shutil.which("ffmpeg") or r"D:\gemini\tools\ffmpeg\bin\ffmpeg.exe"
+    raw = subprocess.check_output(
+        [ffmpeg_bin, "-nostdin", "-threads", "0", "-i", audio_path, "-f", "f32le", "-ac", "1", "-ar", "16000", "-"],
+        stderr=subprocess.DEVNULL,
+    )
+    audio = np.frombuffer(raw, np.float32)
 
 attempts = []
 if req_dev in ("auto", "cuda") and ctranslate2.get_cuda_device_count() > 0:
@@ -151,10 +195,14 @@ if req_dev in ("auto", "cuda") and ctranslate2.get_cuda_device_count() > 0:
     if os.name == "nt":
         try:
             ctypes.CDLL("cublas64_12.dll")
-        except Exception:
+        except Exception as exc:
             cuda_ok = False
+            print(f"[WARN] CUDA cublas64_12.dll unavailable ({exc}); falling back to CPU!", file=sys.stderr)
     if cuda_ok:
-        attempts.append((model_name, "cuda", "int8_float16"))
+        pref_ct = req_ctype or "int8_float16"
+        attempts.append((model_name, "cuda", pref_ct))
+        if pref_ct != "int8_float16":
+            attempts.append((model_name, "cuda", "int8_float16"))
         if model_name != "medium":
             attempts.append(("medium", "cuda", "int8_float16"))
 attempts.append(("small" if model_name == "large-v3-turbo" else model_name, "cpu", "int8"))
@@ -164,6 +212,8 @@ chosen = None
 segs_list = None
 info = None
 for m_name, dev, ctype in attempts:
+    if dev == "cpu" and last_err is not None:
+        print(f"[WARN] CUDA Whisper FAILED ({last_err}); falling back to CPU {m_name}/{ctype}!", file=sys.stderr)
     try:
         model = WhisperModel(m_name, device=dev, compute_type=ctype)
         used_batched = False
@@ -176,7 +226,7 @@ for m_name, dev, ctype in attempts:
         try:
             from faster_whisper import BatchedInferencePipeline
             pipe = BatchedInferencePipeline(model=model)
-            bsz = 10 if dev == "cuda" else 4
+            bsz = (req_bsz_i if req_bsz_i > 0 else 10) if dev == "cuda" else 4
             try:
                 segs, info = pipe.transcribe(
                     audio, language="ar", batch_size=bsz, beam_size=1,
@@ -229,10 +279,18 @@ with open(out_json, "w", encoding="utf-8") as f:
 print(f"OK {dev} {m_name} {len(segs_list)}")
 """
     try:
+        env = os.environ.copy()
+        ld_extra = _linux_cuda_ld_library_path()
+        if ld_extra:
+            env["LD_LIBRARY_PATH"] = f"{ld_extra}:{env.get('LD_LIBRARY_PATH', '')}".strip(":")
         res = subprocess.run(
-            [str(whisper_py), "-c", worker_code, str(audio_path), str(tr_json), model_name, device, prompt],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800,
+            [str(whisper_py), "-c", worker_code, str(audio_path), str(tr_json), model_name, device, prompt, compute_type, str(batch_size or 0)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800, env=env,
         )
+        if res.stderr and "[WARN]" in res.stderr:
+            for ln in res.stderr.splitlines():
+                if "[WARN]" in ln:
+                    print(ln, flush=True)
         if res.returncode != 0 or not tr_json.exists():
             return {"ok": False, "error": (res.stderr or res.stdout)[-400:], "segments": []}
         data = json.loads(tr_json.read_text(encoding="utf-8"))

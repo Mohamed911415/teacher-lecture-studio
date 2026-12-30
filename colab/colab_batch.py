@@ -1,19 +1,23 @@
-"""Zero-Bandwidth Google Colab / Kaggle / Linux GPU Streaming Batch Runner
-for teacher-lecture-studio V4.1.
+"""Zero-Bandwidth Google Colab Streaming Batch Runner (V4.2 — 100% Drive API v3, ZERO FUSE!).
 
-Downloads raw camera chunks ONE FAT32 group at a time directly from ANY Google Drive
-folder URL (inside Google's internal network — 0 MB home internet bandwidth!),
-renders via scripts/edit_lecture.py, saves compact outputs + QA grids to mounted
-Google Drive, deletes raw camera chunks immediately, and generates
-mutafoq_import_links.txt with Drive URLs ready for Mutafoq Fetch-from-URL.
+- Single OAuth prompt (https://www.googleapis.com/auth/drive) — no drive.mount needed!
+- Downloads tiny Thmanyah fonts + teacher assets once to /content/assets.
+- Downloads raw Canon .MOV camera chunks ONE FAT32 split group at a time.
+- Uses windowed <=300s 16k WAV sync matching (prevents 2 GB fftconvolve RAM spikes).
+- Resumable check strictly inside outputs/<slug> folder ID (no cross-folder name collisions).
+- Uploads finished MP4 + sidecars via resumable 32 MB MediaFileUpload, verifies byte size
+  AND MD5 checksum before deleting local files, and emits exact Drive links immediately from
+  resp['id'] (zero FUSE flush loss, zero link lookup race!).
 """
 from __future__ import annotations
 
 import argparse
-import io
+import hashlib
 import json
+import mimetypes
 import os
 import pathlib
+import random
 import re
 import shutil
 import subprocess
@@ -30,6 +34,8 @@ CAM_EXTS = {".mov", ".mts", ".m2ts"}
 TAB_EXTS = {".mp4", ".mkv", ".webm"}
 FAT32_SPLIT_BYTES = int(3.8 * 1024 * 1024 * 1024)
 SMALL_CAM_BYTES = 500 * 1024 * 1024
+FOLDER_MIME = "application/vnd.google-apps.folder"
+SYNC_SCAN_MAX_SEC = 300.0
 
 
 def extract_folder_id(url_or_id: str) -> str:
@@ -50,63 +56,210 @@ def _mvi_num(name: str) -> Optional[int]:
     return int(m.group(1)) if m else None
 
 
+def _md5_file(path: pathlib.Path) -> str:
+    h = hashlib.md5()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(8 * 1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _exec_with_retry(fn, label: str = "Drive API", max_retries: int = 6):
+    from googleapiclient.errors import HttpError
+
+    for attempt in range(1, max_retries + 1):
+        try:
+            return fn()
+        except HttpError as exc:
+            status = getattr(exc.resp, "status", 0)
+            body = str(exc)
+            retryable = status in (429, 500, 502, 503, 504) or (
+                status == 403 and any(k in body for k in ("rateLimitExceeded", "userRateLimitExceeded", "downloadQuotaExceeded"))
+            )
+            if (not retryable) or attempt == max_retries:
+                raise
+            wait = min(60.0, (2 ** attempt) + random.uniform(0.2, 1.5))
+            print(f"    [RETRY] {label} HTTP {status} (attempt {attempt}/{max_retries}), sleeping {wait:.1f}s...", flush=True)
+            time.sleep(wait)
+
+
 def _build_drive_service():
     import google.auth
     from googleapiclient.discovery import build
 
-    creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/drive.readonly"])
+    creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/drive"])
     return build("drive", "v3", credentials=creds, cache_discovery=False)
 
 
-def _list_folder_files(service, folder_id: str) -> List[Dict[str, Any]]:
-    files: List[Dict[str, Any]] = []
+def _list_folder_children(service, folder_id: str, include_folders: bool = False) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
     page_token: Optional[str] = None
     query = f"'{folder_id}' in parents and trashed = false"
     while True:
-        resp = (
-            service.files()
+        resp = _exec_with_retry(
+            lambda: service.files()
             .list(
                 q=query,
                 pageSize=100,
                 pageToken=page_token,
-                fields="nextPageToken, files(id, name, mimeType, size)",
+                fields="nextPageToken, files(id, name, mimeType, size, md5Checksum)",
                 supportsAllDrives=True,
                 includeItemsFromAllDrives=True,
             )
-            .execute()
+            .execute(),
+            label=f"list({folder_id})",
         )
         for item in resp.get("files", []):
-            if item.get("mimeType") == "application/vnd.google-apps.folder":
+            is_dir = item.get("mimeType") == FOLDER_MIME
+            if is_dir and not include_folders:
                 continue
             item["size_int"] = int(item.get("size") or 0)
-            files.append(item)
+            items.append(item)
         page_token = resp.get("nextPageToken")
         if not page_token:
             break
-    return sorted(files, key=lambda x: x["name"].lower())
+    return sorted(items, key=lambda x: x["name"].lower())
+
+
+def _find_or_create_folder(service, name: str, parent_id: Optional[str] = None, create: bool = True) -> Optional[str]:
+    safe = name.replace("'", "\\'")
+    q = f"name = '{safe}' and mimeType = '{FOLDER_MIME}' and trashed = false"
+    if parent_id:
+        q += f" and '{parent_id}' in parents"
+    resp = _exec_with_retry(
+        lambda: service.files()
+        .list(
+            q=q,
+            pageSize=10,
+            fields="files(id, name)",
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+        )
+        .execute(),
+        label=f"find_folder({name})",
+    )
+    hits = resp.get("files", [])
+    if hits:
+        return hits[0]["id"]
+    if not create:
+        return None
+    meta: Dict[str, Any] = {"name": name, "mimeType": FOLDER_MIME}
+    if parent_id:
+        meta["parents"] = [parent_id]
+    created = _exec_with_retry(
+        lambda: service.files().create(body=meta, fields="id", supportsAllDrives=True).execute(),
+        label=f"mkdir({name})",
+    )
+    return created["id"]
 
 
 def _download_drive_file(service, file_id: str, dest: pathlib.Path, size_bytes: int = 0) -> pathlib.Path:
+    from googleapiclient.errors import HttpError
     from googleapiclient.http import MediaIoBaseDownload
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     request = service.files().get_media(fileId=file_id, supportsAllDrives=True)
     t0 = time.time()
-    last_pct = -10
+    last_pct = -20
     with open(dest, "wb") as fh:
         downloader = MediaIoBaseDownload(fh, request, chunksize=64 * 1024 * 1024)
         done = False
         while not done:
-            status, done = downloader.next_chunk(num_retries=5)
-            if status:
+            try:
+                status, done = downloader.next_chunk(num_retries=5)
+            except HttpError as exc:
+                if getattr(exc.resp, "status", 0) in (403, 429, 500, 502, 503, 504):
+                    time.sleep(10)
+                    status, done = downloader.next_chunk(num_retries=5)
+                else:
+                    raise
+            if status and size_bytes >= 50 * 1024 * 1024:
                 pct = int(status.progress() * 100)
                 if pct >= last_pct + 20 or done:
                     last_pct = pct
-                    mb = size_bytes / (1024 * 1024) if size_bytes else 0
+                    mb = size_bytes / (1024 * 1024)
                     elapsed = max(0.1, time.time() - t0)
                     speed = (dest.stat().st_size / (1024 * 1024)) / elapsed if dest.exists() else 0
                     print(f"    ↓ {dest.name}: {pct}% ({mb:.0f} MB, {speed:.1f} MB/s)", flush=True)
     return dest
+
+
+def _download_drive_tree(service, folder_id: str, local_dir: pathlib.Path) -> int:
+    """Recursively download a small Drive folder (fonts / teacher assets) once per session."""
+    local_dir.mkdir(parents=True, exist_ok=True)
+    count = 0
+    for item in _list_folder_children(service, folder_id, include_folders=True):
+        if item.get("mimeType") == FOLDER_MIME:
+            count += _download_drive_tree(service, item["id"], local_dir / item["name"])
+        else:
+            dst = local_dir / item["name"]
+            if not dst.exists() or (item["size_int"] > 0 and dst.stat().st_size != item["size_int"]):
+                _download_drive_file(service, item["id"], dst, item["size_int"])
+            count += 1
+    return count
+
+
+def _find_child_file(service, parent_id: str, name: str) -> Optional[Dict[str, Any]]:
+    safe = name.replace("'", "\\'")
+    resp = _exec_with_retry(
+        lambda: service.files()
+        .list(
+            q=f"'{parent_id}' in parents and name = '{safe}' and trashed = false",
+            pageSize=5,
+            fields="files(id, name, size, md5Checksum)",
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+        )
+        .execute(),
+        label=f"find_file({name})",
+    )
+    hits = resp.get("files", [])
+    return hits[0] if hits else None
+
+
+def _upload_verified(service, local_path: pathlib.Path, parent_id: str, replace_existing: bool = True) -> Dict[str, Any]:
+    """Resumable 32 MB Drive API v3 upload with strict byte-size + MD5 verification."""
+    from googleapiclient.http import MediaFileUpload
+
+    local_size = local_path.stat().st_size
+    local_md5 = _md5_file(local_path)
+    mime = mimetypes.guess_type(local_path.name)[0] or "application/octet-stream"
+    media = MediaFileUpload(str(local_path), mimetype=mime, resumable=True, chunksize=32 * 1024 * 1024)
+
+    existing = _find_child_file(service, parent_id, local_path.name) if replace_existing else None
+    if existing:
+        req = service.files().update(
+            fileId=existing["id"], media_body=media, fields="id,name,size,md5Checksum", supportsAllDrives=True
+        )
+    else:
+        meta = {"name": local_path.name, "parents": [parent_id]}
+        req = service.files().create(
+            body=meta, media_body=media, fields="id,name,size,md5Checksum", supportsAllDrives=True
+        )
+
+    resp = None
+    last_pct = -25
+    while resp is None:
+        status, resp = req.next_chunk(num_retries=6)
+        if status and local_size >= 20 * 1024 * 1024:
+            pct = int(status.progress() * 100)
+            if pct >= last_pct + 25:
+                last_pct = pct
+                print(f"    ↑ {local_path.name}: {pct}% ({local_size / (1024*1024):.0f} MB)", flush=True)
+
+    rem_size = int(resp.get("size") or 0)
+    rem_md5 = str(resp.get("md5Checksum") or "").lower()
+    if rem_size != local_size:
+        raise IOError(f"Drive upload size mismatch for {local_path.name}: local={local_size} vs remote={rem_size}")
+    if rem_md5 and rem_md5 != local_md5.lower():
+        raise IOError(f"Drive upload MD5 mismatch for {local_path.name}: local={local_md5} vs remote={rem_md5}")
+
+    return {
+        "id": resp["id"],
+        "name": resp["name"],
+        "size": rem_size,
+        "url": f"https://drive.google.com/file/d/{resp['id']}/view",
+    }
 
 
 def _group_drive_camera_splits(cam_items: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
@@ -129,72 +282,54 @@ def _group_drive_camera_splits(cam_items: List[Dict[str, Any]]) -> List[List[Dic
 
 
 def _find_teacher_config(teacher_dir: pathlib.Path) -> pathlib.Path:
-    for name in ("config.json",):
-        cand = teacher_dir / name
-        if cand.exists():
-            return cand
+    cand = teacher_dir / "config.json"
+    if cand.exists():
+        return cand
     matches = sorted(teacher_dir.glob("teacher*.json")) or sorted(teacher_dir.glob("*.json"))
     if not matches:
         raise FileNotFoundError(f"No teacher config JSON found in {teacher_dir}")
     return matches[0]
 
 
-def _lookup_drive_file_url(service, filename: str, parent_hint_name: str = "") -> str:
-    try:
-        safe = filename.replace("'", "\\'")
-        resp = (
-            service.files()
-            .list(
-                q=f"name = '{safe}' and trashed = false",
-                pageSize=5,
-                fields="files(id, name, webViewLink)",
-                supportsAllDrives=True,
-                includeItemsFromAllDrives=True,
-            )
-            .execute()
-        )
-        items = resp.get("files", [])
-        if items:
-            fid = items[0]["id"]
-            return f"https://drive.google.com/file/d/{fid}/view"
-    except Exception:
-        pass
-    return ""
-
-
-def _copy_sidecars(local_out_mp4: pathlib.Path, out_dir: pathlib.Path) -> List[str]:
+def _upload_sidecars_verified(service, local_out_mp4: pathlib.Path, out_folder_id: str, preview_dir: pathlib.Path) -> Dict[str, Dict[str, Any]]:
     stem = local_out_mp4.stem
-    copied: List[str] = []
-    candidates = [
-        local_out_mp4,
-        local_out_mp4.parent / f"{stem}_qa_grid.jpg",
-        local_out_mp4.parent / f"{stem}_qa_report.json",
-        local_out_mp4.parent / f"{stem}_qa_report.md",
-        local_out_mp4.parent / f"{stem}_youtube_chapters.txt",
-        local_out_mp4.parent / f"{stem}_chapters_auto.json",
-        local_out_mp4.parent / f"{stem}.srt",
-        local_out_mp4.parent / f"{stem}_transcript.json",
-        local_out_mp4.parent / f"{stem}_review_edl.html",
+    names = [
+        local_out_mp4.name,
+        f"{stem}_qa_grid.jpg",
+        f"{stem}_qa_report.json",
+        f"{stem}_qa_report.md",
+        f"{stem}_youtube_chapters.txt",
+        f"{stem}_chapters_auto.json",
+        f"{stem}.srt",
+        f"{stem}_transcript.json",
+        f"{stem}_review_edl.html",
     ]
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for src in candidates:
-        if src.exists():
-            dst = out_dir / src.name
-            shutil.copy2(src, dst)
-            copied.append(str(dst))
-    return copied
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    uploaded: Dict[str, Dict[str, Any]] = {}
+    for nm in names:
+        src = local_out_mp4.parent / nm
+        if not src.exists():
+            continue
+        uploaded[nm] = _upload_verified(service, src, out_folder_id, replace_existing=True)
+        # Keep tiny preview artifacts locally for Colab Cell 4 display
+        if nm.endswith(("_qa_grid.jpg", "_youtube_chapters.txt", "_qa_report.md")):
+            shutil.copy2(src, preview_dir / nm)
+    return uploaded
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Zero-Bandwidth Colab Streaming Batch Runner (V4.1)")
-    ap.add_argument("--drive-folder", required=True, help="Google Drive folder URL or ID containing raw lecture files")
-    ap.add_argument("--teacher-dir", required=True, help="Mounted Drive path to teacher config/assets directory")
-    ap.add_argument("--out-dir", required=True, help="Mounted Drive output directory for rendered lectures")
-    ap.add_argument("--work-dir", default="/content/work", help="Fast local SSD scratch directory (cleaned per part)")
+    ap = argparse.ArgumentParser(description="Zero-Bandwidth Colab Streaming Batch Runner (V4.2, 100% Drive API v3)")
+    ap.add_argument("--drive-folder", required=True, help="Google Drive raw folder URL or ID")
+    ap.add_argument("--drive-root-name", default="Mutafoq_Lecture_Studio", help="Root studio folder name in Drive")
+    ap.add_argument("--teacher-slug", default="english-genius", help="Teacher folder slug under teachers/ and outputs/")
+    ap.add_argument("--teacher-dir", default="", help="Optional local teacher dir override (skips Drive download)")
+    ap.add_argument("--assets-dir", default="/content/assets", help="Local cache for tiny fonts + teacher assets")
+    ap.add_argument("--preview-dir", default="/content/last_run", help="Local dir retaining tiny QA grids & links")
+    ap.add_argument("--work-dir", default="/content/work", help="Fast local SSD scratch dir (cleaned per part)")
     ap.add_argument("--profile", default="fast-h264-gpu", help="Encoding profile")
-    ap.add_argument("--lesson-meta", default="", help="Optional subtitle override passed to edit_lecture.py")
-    ap.add_argument("--use-intro", action="store_true", help="Attach detected standalone intro (<=120s) to Part 1")
-    ap.add_argument("--max-parts", type=int, default=0, help="Limit number of camera groups processed (0 = all)")
+    ap.add_argument("--lesson-meta", default="")
+    ap.add_argument("--use-intro", action="store_true")
+    ap.add_argument("--max-parts", type=int, default=0)
     ap.add_argument("--pdf-warm", action="store_true")
     ap.add_argument("--skip-denoise", action="store_true")
     ap.add_argument("--reverb-rescue", action="store_true")
@@ -203,21 +338,53 @@ def main() -> None:
     args = ap.parse_args()
 
     folder_id = extract_folder_id(args.drive_folder)
-    teacher_dir = pathlib.Path(args.teacher_dir).resolve()
-    out_dir = pathlib.Path(args.out_dir).resolve()
+    assets_dir = pathlib.Path(args.assets_dir).resolve()
+    preview_dir = pathlib.Path(args.preview_dir).resolve()
     work_dir = pathlib.Path(args.work_dir).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    preview_dir.mkdir(parents=True, exist_ok=True)
     work_dir.mkdir(parents=True, exist_ok=True)
+
+    service = _build_drive_service()
+
+    # 1. Resolve Mutafoq_Lecture_Studio via Drive API v3 (NO drive.mount!)
+    root_id = _find_or_create_folder(service, args.drive_root_name, create=False)
+    if not root_id:
+        raise FileNotFoundError(f"Drive root folder '{args.drive_root_name}' not found!")
+
+    if args.teacher_dir:
+        teacher_dir = pathlib.Path(args.teacher_dir).resolve()
+    else:
+        fonts_root_id = _find_or_create_folder(service, "fonts", parent_id=root_id, create=False)
+        if fonts_root_id:
+            thm_id = _find_or_create_folder(service, "thmanyah", parent_id=fonts_root_id, create=False)
+            if thm_id:
+                local_fonts = assets_dir / "fonts" / "thmanyah"
+                n_f = _download_drive_tree(service, thm_id, local_fonts)
+                os.environ["THMANYAH_FONT_ROOT"] = str(local_fonts)
+                print(f"[COLAB-BATCH] Downloaded/cached {n_f} font file(s) -> {local_fonts}")
+        teachers_id = _find_or_create_folder(service, "teachers", parent_id=root_id, create=False)
+        if not teachers_id:
+            raise FileNotFoundError(f"Missing 'teachers/' inside '{args.drive_root_name}'")
+        slug_id = _find_or_create_folder(service, args.teacher_slug, parent_id=teachers_id, create=False)
+        if not slug_id:
+            raise FileNotFoundError(f"Missing 'teachers/{args.teacher_slug}' inside '{args.drive_root_name}'")
+        teacher_dir = assets_dir / "teachers" / args.teacher_slug
+        n_t = _download_drive_tree(service, slug_id, teacher_dir)
+        print(f"[COLAB-BATCH] Downloaded/cached {n_t} teacher asset(s) -> {teacher_dir}")
+
+    outputs_root_id = _find_or_create_folder(service, "outputs", parent_id=root_id, create=True)
+    out_folder_id = _find_or_create_folder(service, args.teacher_slug, parent_id=outputs_root_id, create=True)
+    assert out_folder_id is not None
 
     cfg_path = _find_teacher_config(teacher_dir)
     print(f"[COLAB-BATCH] Config: {cfg_path}")
-    print(f"[COLAB-BATCH] Output Dir: {out_dir}")
-    print(f"[COLAB-BATCH] Drive Folder ID: {folder_id}")
+    print(f"[COLAB-BATCH] Drive Outputs Folder ID: {out_folder_id} (https://drive.google.com/drive/folders/{out_folder_id})")
 
-    service = _build_drive_service()
-    all_files = _list_folder_files(service, folder_id)
+    # 2. List raw lecture files
+    all_files = _list_folder_children(service, folder_id, include_folders=False)
     if not all_files:
-        raise RuntimeError(f"No files found in Drive folder: {folder_id}")
+        raise RuntimeError(f"No files found in raw Drive folder: {folder_id}")
 
     cam_items = [
         f for f in all_files
@@ -232,9 +399,10 @@ def main() -> None:
 
     total_cam_gb = sum(f["size_int"] for f in cam_items) / (1024 ** 3)
     total_tab_gb = sum(f["size_int"] for f in tab_items) / (1024 ** 3)
-    print(f"[COLAB-BATCH] Found {len(tab_items)} tablet video(s) ({total_tab_gb:.2f} GB) & {len(cam_groups)} camera group(s) ({len(cam_items)} files, {total_cam_gb:.2f} GB)")
+    free_gb = shutil.disk_usage(work_dir).free / (1024 ** 3)
+    print(f"[COLAB-BATCH] Found {len(tab_items)} tablet video(s) ({total_tab_gb:.2f} GB) & {len(cam_groups)} cam group(s) ({total_cam_gb:.2f} GB) | Free SSD: {free_gb:.1f} GB")
 
-    # 1. Download small tablet Screenrecorders once + extract 16k WAVs
+    # 3. Download small tablet videos once + extract windowed <=300s 16k WAVs for low-RAM sync
     tabs_dir = work_dir / "tabs"
     wavs_dir = work_dir / "wavs"
     tabs_dir.mkdir(parents=True, exist_ok=True)
@@ -246,14 +414,15 @@ def main() -> None:
         if not local_t.exists() or local_t.stat().st_size != item["size_int"]:
             _download_drive_file(service, item["id"], local_t, item["size_int"])
         pr = probe_media(local_t)
+        dur = get_duration(pr)
         wav = None
         if has_audio_stream(pr):
             wav = wavs_dir / f"tab_{local_t.stem}.wav"
             if not wav.exists():
-                extract_mono_wav(local_t, wav, sr=16000)
-        tabs.append({"item": item, "path": local_t, "dur": get_duration(pr), "wav": wav, "matched": False})
+                extract_mono_wav(local_t, wav, sr=16000, max_sec=min(SYNC_SCAN_MAX_SEC, dur))
+        tabs.append({"item": item, "path": local_t, "dur": dur, "wav": wav, "matched": False})
 
-    # 2. Scan small camera clips (<500 MB) first to detect standalone intro (<=120s)
+    # 4. Scan small camera clips (<500 MB) for standalone intro (<=120s)
     intro_path: Optional[pathlib.Path] = None
     intro_dir = work_dir / "intro"
     main_groups: List[List[Dict[str, Any]]] = []
@@ -274,6 +443,7 @@ def main() -> None:
                     if sc.get("sync_confident"):
                         matched_tab = True
                         break
+                cw.unlink(missing_ok=True)
             if (not matched_tab) and dur <= 120.0:
                 if intro_path is None:
                     intro_path = cand
@@ -288,7 +458,7 @@ def main() -> None:
     import_links: List[str] = []
     processed = 0
 
-    # 3. Stream camera groups ONE group at a time (Zero-Overflow!)
+    # 5. Stream camera groups ONE group at a time
     for gi, grp in enumerate(main_groups):
         if args.max_parts > 0 and processed >= args.max_parts:
             print(f"[COLAB-BATCH] Reached --max-parts={args.max_parts}; stopping.")
@@ -304,21 +474,22 @@ def main() -> None:
         local_out_dir.mkdir(parents=True, exist_ok=True)
 
         grp_names = [g["name"] for g in grp]
-        grp_gb = sum(g["size_int"] for g in grp) / (1024 ** 3)
-        print(f"\n[GROUP {gi+1}/{len(main_groups)}] Downloading {grp_names} ({grp_gb:.2f} GB)...")
+        grp_bytes = sum(g["size_int"] for g in grp)
+        grp_gb = grp_bytes / (1024 ** 3)
+        free_now_gb = shutil.disk_usage(work_dir).free / (1024 ** 3)
+        print(f"\n[GROUP {gi+1}/{len(main_groups)}] Downloading {grp_names} ({grp_gb:.2f} GB) | Free SSD: {free_now_gb:.1f} GB")
 
         local_cams: List[pathlib.Path] = []
         try:
             for g in grp:
                 local_cams.append(_download_drive_file(service, g["id"], cur_cam_dir / g["name"], g["size_int"]))
 
-            # Match against unmatched tablet videos via Dual-Gate Sync
             first_cam = local_cams[0]
             cam_pr = probe_media(first_cam)
             best: Optional[Tuple[float, int, Dict[str, Any]]] = None
             if has_audio_stream(cam_pr):
                 cam_wav = wavs_dir / f"cam_{first_cam.stem}.wav"
-                extract_mono_wav(first_cam, cam_wav, sr=16000, max_sec=min(360.0, get_duration(cam_pr)))
+                extract_mono_wav(first_cam, cam_wav, sr=16000, max_sec=min(SYNC_SCAN_MAX_SEC, get_duration(cam_pr)))
                 for ti, t in enumerate(tabs):
                     if t["matched"] or not t["wav"]:
                         continue
@@ -338,19 +509,19 @@ def main() -> None:
             tab = tabs[ti]
             tab["matched"] = True
             pair_id = tab["path"].stem
-            final_drive_mp4 = out_dir / f"{pair_id}_edited.mp4"
+            out_mp4_name = f"{pair_id}_edited.mp4"
             processed += 1
 
-            # Resumable skip if output already exists on mounted Drive!
-            if final_drive_mp4.exists() and final_drive_mp4.stat().st_size > 1_000_000:
-                print(f"  [SKIP] Already rendered on Drive: {final_drive_mp4.name}")
-                url = _lookup_drive_file_url(service, final_drive_mp4.name)
-                if url:
-                    import_links.append(f"{pair_id}\t{url}")
+            # Resumable check strictly inside outputs/<slug> folder ID!
+            existing = _find_child_file(service, out_folder_id, out_mp4_name)
+            if existing and int(existing.get("size") or 0) > 1_000_000:
+                url = f"https://drive.google.com/file/d/{existing['id']}/view"
+                print(f"  [SKIP] Already uploaded & verified in Drive outputs folder: {out_mp4_name}")
+                import_links.append(f"{pair_id}\t{url}")
                 summary_results.append({"id": pair_id, "group": grp_names, "status": "skipped_exists", "url": url})
                 continue
 
-            local_out_mp4 = local_out_dir / f"{pair_id}_edited.mp4"
+            local_out_mp4 = local_out_dir / out_mp4_name
             lesson_title = f"Part {processed}: {pair_id}"
             cmd = [
                 sys.executable, "-u", str(edit_script),
@@ -382,38 +553,45 @@ def main() -> None:
             rc = subprocess.run(cmd).returncode
             elapsed = round(time.time() - t_r, 1)
 
-            copied = _copy_sidecars(local_out_mp4, out_dir) if local_out_mp4.exists() else []
-            url = _lookup_drive_file_url(service, final_drive_mp4.name) if final_drive_mp4.exists() else ""
-            if url:
-                import_links.append(f"{pair_id}\t{url}")
-            summary_results.append({
-                "id": pair_id,
-                "group": grp_names,
-                "status": "ok" if rc == 0 else "error",
-                "exit_code": rc,
-                "render_sec": elapsed,
-                "copied_files": len(copied),
-                "url": url or str(final_drive_mp4),
-            })
-            print(f"  [DONE] {pair_id} | rc={rc} | {elapsed}s | saved {len(copied)} files -> {out_dir}")
+            if rc == 0 and local_out_mp4.exists():
+                uploaded = _upload_sidecars_verified(service, local_out_mp4, out_folder_id, preview_dir)
+                mp4_url = uploaded[out_mp4_name]["url"]
+                import_links.append(f"{pair_id}\t{mp4_url}")
+                summary_results.append({
+                    "id": pair_id,
+                    "group": grp_names,
+                    "status": "ok",
+                    "exit_code": 0,
+                    "render_sec": elapsed,
+                    "uploaded_files": len(uploaded),
+                    "url": mp4_url,
+                })
+                print(f"  [VERIFIED] {pair_id} | {elapsed}s | {len(uploaded)} files verified on Drive -> {mp4_url}")
+            else:
+                summary_results.append({"id": pair_id, "group": grp_names, "status": "error", "exit_code": rc, "render_sec": elapsed})
+                print(f"  [ERROR] {pair_id} failed with rc={rc} after {elapsed}s")
         finally:
-            # IMMEDIATELY free local SSD after every camera group!
             shutil.rmtree(cur_cam_dir, ignore_errors=True)
             shutil.rmtree(tmp_render_dir, ignore_errors=True)
             shutil.rmtree(local_out_dir, ignore_errors=True)
 
-    # Save import links + summary on mounted Drive
-    links_txt = out_dir / "mutafoq_import_links.txt"
-    links_txt.write_text("\n".join(import_links) if import_links else "Share output files on Drive and paste their links into Mutafoq.", encoding="utf-8")
+    # Save & upload manifest + Mutafoq import links
+    links_txt = preview_dir / "mutafoq_import_links.txt"
+    links_txt.write_text("\n".join(import_links) if import_links else "No completed uploads.", encoding="utf-8")
     summary = {
         "drive_folder_id": folder_id,
-        "teacher_dir": str(teacher_dir),
-        "out_dir": str(out_dir),
+        "outputs_folder_id": out_folder_id,
+        "outputs_folder_url": f"https://drive.google.com/drive/folders/{out_folder_id}",
+        "teacher_slug": args.teacher_slug,
         "standalone_intro": str(intro_path) if intro_path else None,
         "results": summary_results,
     }
-    (out_dir / "colab_batch_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"\n[COLAB-BATCH] FINISHED! Summary saved to: {out_dir / 'colab_batch_summary.json'}")
+    summary_path = preview_dir / "colab_batch_summary.json"
+    summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    _upload_verified(service, links_txt, out_folder_id, replace_existing=True)
+    _upload_verified(service, summary_path, out_folder_id, replace_existing=True)
+
+    print(f"\n[COLAB-BATCH] DONE! Drive outputs: https://drive.google.com/drive/folders/{out_folder_id}")
     if import_links:
         print("\n=== MUTAFOQ IMPORT LINKS ===")
         print("\n".join(import_links))

@@ -77,6 +77,8 @@ def get_video_stream_info(probe: Dict[str, Any]) -> Dict[str, Any]:
 
 def extract_mono_wav(src: str | pathlib.Path, dst: pathlib.Path, sr: int = 48000, max_sec: Optional[float] = None, start_sec: float = 0.0) -> None:
     cmd = ["ffmpeg", "-y"]
+    if str(src).lower().endswith(".txt"):
+        cmd.extend(["-f", "concat", "-safe", "0"])
     if start_sec > 0.0:
         cmd.extend(["-ss", f"{start_sec:.3f}"])
     cmd.extend(["-i", str(src), "-vn", "-ac", "1", "-ar", str(sr), "-c:a", "pcm_s16le"])
@@ -405,10 +407,11 @@ def denoise_audio(
     skip_denoise: bool = False,
     reverb_rescue: bool = False,
     atten_lim_db: int = 15,
+    max_workers: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Run DeepFilterNet 3 CLI with verified flags:
       -D (--compensate-delay) + -a 15 (--atten-lim-db 15, prevents dead-silence pumping).
-      Splits audio > 120s into 4 parallel chunks with 2.0s overlap head (~3.4x faster!).
+      Splits audio > 120s into parallel chunks (capped by hardware profile / CPU count) with 2.0s overlap head.
       Adds --pf only when --reverb-rescue is enabled for harsh/noisy rooms.
     """
     if skip_denoise:
@@ -435,7 +438,7 @@ def denoise_audio(
         dur_sec = total_frames / float(sr) if sr > 0 else 0.0
 
         if dur_sec > 120.0 and sr == 48000:
-            n_chunks = 4
+            n_chunks = min(max_workers or 4, max(1, os.cpu_count() or 2))
             overlap_frames = int(2.0 * sr)
             fade_len = int(0.005 * sr)
             chunk_len = (total_frames + n_chunks - 1) // n_chunks
@@ -544,6 +547,7 @@ def fused_align_and_broadcast(
     target_lufs: float = -14.0,
     tp: float = -2.6,
     lra: float = 7.0,
+    df_workers: Optional[int] = None,
 ) -> Tuple[pathlib.Path, pathlib.Path, Dict[str, Any], Dict[str, Any]]:
     """V4 Smart SNR-Gated 1-Pass Broadcast Engine:
       - If clean mic (SNR >= 38 dB) and not forced/reverb_rescue: skips DFN3 & folds gentle
@@ -588,8 +592,9 @@ def fused_align_and_broadcast(
             f"[ameas]loudnorm=I={target_lufs}:TP={tp}:LRA={lra}:print_format=json,anullsink"
         )
         sil_wav = work_dir / "aligned_48k.wav"
+        in_fmt = ["-f", "concat", "-safe", "0"] if str(src_path).lower().endswith(".txt") else []
         p = run_cmd([
-            "ffmpeg", "-y", "-hide_banner", "-i", str(src_path), "-vn",
+            "ffmpeg", "-y", "-hide_banner", *in_fmt, "-i", str(src_path), "-vn",
             "-filter_complex", fc,
             "-map", "[asil]", "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(sil_wav),
             "-map", "[aout]", "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(pre_norm),
@@ -608,12 +613,13 @@ def fused_align_and_broadcast(
             m1 = measure_loudness(pre_norm, target_lufs=target_lufs, tp=tp, lra=lra)
     else:
         aligned_48k = work_dir / "aligned_48k.wav"
+        in_fmt = ["-f", "concat", "-safe", "0"] if str(src_path).lower().endswith(".txt") else []
         run_cmd([
-            "ffmpeg", "-y", "-i", str(src_path), "-vn",
+            "ffmpeg", "-y", *in_fmt, "-i", str(src_path), "-vn",
             "-af", ",".join(af_align), "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(aligned_48k),
         ])
         sil_wav = work_dir / "denoised_48k.wav"
-        dn_info = denoise_audio(aligned_48k, sil_wav, skip_denoise=False, reverb_rescue=reverb_rescue, atten_lim_db=15)
+        dn_info = denoise_audio(aligned_48k, sil_wav, skip_denoise=False, reverb_rescue=reverb_rescue, atten_lim_db=15, max_workers=df_workers)
         fc = (
             f"[0:a]{eq_tail},asplit=2[aout][ameas];"
             f"[ameas]loudnorm=I={target_lufs}:TP={tp}:LRA={lra}:print_format=json,anullsink"
@@ -883,19 +889,27 @@ def build_motion_aware_edl(
       2) Short Silent Drawing (motion & <= 6s)   -> KEEP 1.0x.
       3) Long Silent Drawing  (motion & >  6s)   -> SPEEDUP 2.0x (muted room-tone).
     """
-    # Adaptive floor safeguard: if DFN3 attenuation limit + loudnorm lifted residual noise above -36dB,
+    # Adaptive floor safeguard (streaming 10s blocks — <2 MB RAM even on 90-min lectures!):
+    # if DFN3 attenuation limit + loudnorm lifted residual noise above -36dB,
     # nudge silence threshold slightly above the measured quiet floor (capped at -26dB so speech is never cut).
     try:
-        y_s, sr_s = sf.read(str(wav_path), dtype="float32")
-        if y_s.ndim > 1:
-            y_s = y_s.mean(axis=1)
+        info_s = sf.info(str(wav_path))
+        sr_s = int(info_s.samplerate)
         fr = max(1, int(sr_s * 0.1))
-        n_fr = len(y_s) // fr
-        if n_fr >= 10:
-            rms_db = 20.0 * np.log10(np.sqrt(np.mean(y_s[: n_fr * fr].reshape(n_fr, fr) ** 2, axis=1)) + 1e-9)
-            floor_db = float(np.percentile(rms_db, 5))
-            if floor_db > threshold_db - 2.0:
-                threshold_db = min(-26.0, round(floor_db + 5.0, 1))
+        rms_chunks: List[np.ndarray] = []
+        for blk in sf.blocks(str(wav_path), blocksize=fr * 100, dtype="float32"):
+            if blk.ndim > 1:
+                blk = blk.mean(axis=1)
+            n_fr_blk = len(blk) // fr
+            if n_fr_blk > 0:
+                rms_vals = np.sqrt(np.mean(blk[: n_fr_blk * fr].reshape(n_fr_blk, fr) ** 2, axis=1))
+                rms_chunks.append(20.0 * np.log10(rms_vals + 1e-9))
+        if rms_chunks:
+            rms_db = np.concatenate(rms_chunks)
+            if len(rms_db) >= 10:
+                floor_db = float(np.percentile(rms_db, 5))
+                if floor_db > threshold_db - 2.0:
+                    threshold_db = min(-26.0, round(floor_db + 5.0, 1))
     except Exception:
         pass
 
