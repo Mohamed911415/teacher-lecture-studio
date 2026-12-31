@@ -1,9 +1,9 @@
 ---
 name: teacher-lecture-studio
-description: Automated end-to-end editing skill (V4.2.1 Lean — GTX 1650 + Google Colab Free T4) for full-length (30–90 min) teacher tablet/iPad explanation lectures (1920x1080, 16:9). Hybrid Zero-Flash CUDA compositing (NVDEC cuvid crop → scale_cuda → hwdownload compact streams → fps=25 YUV420p overlay + drawbox → h264_nvenc p2 -bf 2, avoiding FFmpeg 9.1 overlay_cuda flash race!), SNR-gated bypass + s16 mono clamp Broadcast Audio (-14 LUFS / -2.6 dBTP pre-AAC headroom, zero afftdn+deesser mute holes), automated flash & audio-hole QA gates, cuDNN 9 + float16 Whisper on T4, and 100% Drive API v3 Colab batching (`colab/colab_batch.py`).
+description: Automated end-to-end editing skill (V4.4 — GTX 1650 + Google Colab T4 Standard) for full-length (30–90 min) teacher tablet/iPad explanation lectures (1920x1080, 16:9). Hybrid Zero-Flash CUDA compositing (NVDEC cuvid crop → scale_cuda=W:H:format=nv12 → hwdownload,format=nv12,format=yuv420p → fps=25 YUV420p overlay → h264_nvenc p2 -bf 2, 0 CUDA fallbacks on FFmpeg n8.1.4), YuNet auto-face framing, upfront extract_dual_wav, SNR-gated bypass + 192k fast AAC Broadcast Audio (-14 LUFS / -2.8 dBTP measured), automated flash & audio-hole QA gates, cuDNN 9 + float16 Whisper on T4, 100% Drive API v3 Colab batching (T4 Standard 1.32 CU/hr default, AUTO_DISCONNECT=True, runs_history.csv/md, DONE.txt, live_last.log), and adaptive auto-re-scheduling unattended monitoring.
 ---
 
-# Teacher Lecture Studio (V4.2 Lean — GTX 1650 + Colab Free T4)
+# Teacher Lecture Studio (V4.4 — GTX 1650 + Colab T4 Standard)
 
 Repeatable, ultra-fast, multi-teacher post-production pipeline for **full 30–90 minute tablet explanation lectures** (`1920×1080`, `16:9`).
 
@@ -27,8 +27,9 @@ Repeatable, ultra-fast, multi-teacher post-production pipeline for **full 30–9
     - When linear headroom fits (`TP <= -2.0 dBTP`), folds exact scalar gain directly inside streaming `splice_pcm_edl()` (zero extra WAV pass!).
   - **V4 Pure Zero-Copy CUDA Compositor (`scripts/edit_lecture.py`):**
     - **Phase 1 4-way DAG:** `[SNR-Gated 1-Pass Audio ‖ Constant-FPS CUDA Motion Scan ‖ Intro 1.10× + Lower-Third ‖ Overlapped GPU Whisper]` run concurrently.
-    - **Hybrid Zero-Flash CUDA Pipeline (`V4.2.1`, `hw_profile.py` auto-tunes `W=4` local / `W=2` Colab T4):** NVDEC `hevc_cuvid -crop` / `h264_cuvid -crop` → `scale_cuda(bgr0→yuv420p)` → `hwdownload` ONLY compact pre-scaled tablet/cam streams → clean `YUV420p` `fps={fps}` `pad` + `transpose` + Single Punch-Out `overlay` + `drawbox` progress bar → unified TV-range BT.709 **`h264_nvenc -preset p2 -cq 28 -bf 2`** (faster AND eliminates FFmpeg 9.1 `overlay_cuda` async surface-pool flashing!). Auto-falls back per-segment to CPU decode (semaphore-capped to `1` on 2-vCPU Colab!).
-    - **Google Colab Free T4 Cloud Factory (`colab/`):** 100% Drive API v3 (NO `drive.mount` FUSE!) with single OAuth prompt, driver-matched pinned BtbN FFmpeg (`n7.1`/`n8.0`/`master`), `google-chrome-stable.deb` (no Ubuntu 22.04 Snap stub), pinned `cuDNN 9 + LD_LIBRARY_PATH + float16 bsz=16` Whisper, fail-loud Cell 1 preflight gate, verified MD5+size resumable uploads, and instant `mutafoq_import_links.txt`.
+    - **Hybrid Zero-Flash CUDA Pipeline (`V4.4`, `hw_profile.py` auto-tunes `W=4` local / `W=2` Colab T4):** NVDEC `hevc_cuvid -crop` / `h264_cuvid -crop` → 1-pass `scale_cuda=W:H:format=nv12` → `hwdownload,format=nv12,format=yuv420p` (ONLY compact pre-scaled tablet/cam streams; avoids FFmpeg `n8.1.4` `semiplanar8 -> bgr0` error and achieves `0` CUDA fallbacks!) → clean `YUV420p` `fps={fps}` `pad` + `transpose` + Single Punch-Out `overlay` + `drawbox` progress bar → unified TV-range BT.709 **`h264_nvenc -preset p2 -cq 28 -bf 2`** (faster AND eliminates `overlay_cuda` async surface-pool flashing!). Auto-falls back per-segment to CPU decode (semaphore-capped to `1` on 2-vCPU Colab!).
+    - **YuNet Auto-Face Framing & Upfront Dual-WAV (`V4.4`):** Runs OpenCV YuNet (`assets/models/face_detection_yunet_2023mar.onnx`) across sampled frames for automatic cam framing (aspect-ratio-agnostic, top-anchored portrait clamp, `lock_manual_crop` opt-out) so the teacher's face is never cropped. Extracts dual audio WAVs once upfront (`extract_dual_wav`) to avoid duplicate `.MOV` demux passes, and encodes final audio with **`-c:a aac -aac_coder fast -b:a 192k`** (eliminating FFmpeg `n8.1.4` `twoloop` peak overshoot while preserving `-14 LUFS` / `-2.8 dBTP` headroom).
+    - **Google Colab T4 Standard Cloud Factory (`colab/`):** 100% Drive API v3 (NO `drive.mount` FUSE!) on **`T4 Standard (1.32 CU/hr)`** by default (`T4 High-RAM` is `2.17 CU/hr`), with single OAuth prompt, driver-matched pinned BtbN FFmpeg (`n7.1`/`n8.0`/`master`), `google-chrome-stable.deb` (no Ubuntu 22.04 Snap stub), pinned `cuDNN 9 + LD_LIBRARY_PATH + float16 bsz=16` Whisper, fail-loud Cell 1 preflight gate, verified MD5+size resumable uploads, `pair_map.json` `[ZERO-DL SKIP]`, `AUTO_DISCONNECT=True`, `runs_history.csv/md` telemetry, `DONE.txt` / `DONE_WITH_ERRORS.txt` completion markers, `live_last.log` progress log, and instant `mutafoq_import_links.txt`.
     - **Stage 6 overlapped AAC encode + `-vn` loudness QA** run in parallel with video rendering, finishing with a pure `-c:v copy -c:a copy` mux!
     - **Constant-fps CUDA motion scan (`analyze_tablet_motion`):** `-hwaccel cuda` + `scale_cuda=320:180:format=nv12,hwdownload,format=nv12,fps=2.0,format=gray` with proportional NumPy crop (NO variable-GOP `-skip_frame nokey` drift — 100% exact timestamps!).
     - **Full-screen intro video:** default **`--intro-rotate-cw 0`**, `1.10×` crop + subtle contrast grade + 6s `intro_lower_third.png` (`Thmanyah Serif Display`).
@@ -83,6 +84,20 @@ Outputs `_qa_grid.jpg`, `_qa_report.json` (with `timings_sec` + `cuda_fallbacks`
 - `tp_pass`: `final_tp <= -0.8 dBTP`
 - `sync_pass`: `sync_confident == true`
 - `freeze_free`: zero `>=60s` frozen tablet spans
+
+## Unattended Colab Monitoring Loop (Adaptive Auto-Re-Schedule)
+When monitoring a running Colab batch unattended, keep checking in a self-re-scheduling loop until completion or a real crash — **never stop early and wait for the user to ask again**:
+
+1. **Initial timer:** Immediately after launching a Colab run, call `schedule` with a one-shot timer sized to the expected run duration (e.g., `15 min` for a single ~30-min part; `25–30 min` for a full multi-part batch).
+2. **Drive-first check on wakeup:** Check the teacher output folder on Drive via `gdrive readonly ls` (and read `live_last.log` if present) for `DONE.txt` or `DONE_WITH_ERRORS.txt` newer than the run start timestamp.
+3. **Self-looping adaptive re-schedule (never stop early):** If neither completion marker is present yet, do **not** stop or hand back to wait for the user. Estimate the next wait from observed progress and immediately call `schedule` again:
+   - **`5–8 min`** (or **`10 min`** for multi-part batches) while still downloading/rendering and the target `.mp4` has not appeared yet.
+   - **`2–3 min`** if the rendered `.mp4` just appeared on Drive and only sidecars, `_FULL_LECTURE.mp4` merge, or `DONE.txt` remain.
+   - **Always embed this same self-re-scheduling rule inside the new `schedule` `Prompt`** so each wakeup repeats the loop automatically until finished.
+4. **Overdue / stall guard:** Only if elapsed wall time exceeds `1.75×–2×` expected duration (or `live_last.log` shows no progress for `>15 min`), inspect the Colab tab using the `browser` subagent (`Model: "flash"`).
+   - If still actively progressing, compute a fresh adaptive wait from the visible log and re-schedule automatically.
+   - If crashed, disconnected, or blocked on an interactive prompt, stop re-scheduling and report the exact error and last log lines to the user.
+5. **Completion handoff:** Once `DONE.txt` or `DONE_WITH_ERRORS.txt` appears, download `_qa_report.json`, `_qa_grid.jpg`, and `runs_history.csv/md`, confirm `0 active sessions` when applicable, and present the full report/audit automatically.
 
 ## References
 - [TEACHER_RECORDING_CHECKLIST.md](references/TEACHER_RECORDING_CHECKLIST.md)
