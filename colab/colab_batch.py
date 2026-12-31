@@ -438,8 +438,9 @@ def _rebuild_runs_history(service, outputs_root_id: str, preview_dir: pathlib.Pa
         "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---|---|---|",
     ]
     for row in rows:
+        short_part = str(row["part_id"]).replace("Screenrecorder-", "")
         md_lines.append(
-            f"| {row['ver']} | {row['teacher_slug']} | `{row['part_id'][-18:]}` | {row['hw_tier']} "
+            f"| {row['ver']} | {row['teacher_slug']} | `{short_part}` | {row['hw_tier']} "
             f"| {row['body_sec']} | {row['s1_probe_s']} | {row['s4_p1_s']} | {row['s6_comp_s']} | {row['s6_rt_ratio']}× "
             f"| {row['wall_s']} | {row['ccu_compute_est']} | {row['cuda_ok_of_total']} | {row['tp_final_db']} "
             f"| {row['cam_framing_mode']} | {row['cam_edge_clipped']} | {'✅' if row['qa_pass'] else '⚠️'} |"
@@ -680,167 +681,251 @@ def main() -> None:
             cand.unlink(missing_ok=True)
         main_groups.append(grp)
 
+    from concurrent.futures import ThreadPoolExecutor
+
+    # Load persistent pair_map.json from Drive outputs/<slug>/ for zero-waste --only-part skipping!
+    pair_map: Dict[str, Dict[str, Any]] = {}
+    pair_map_item = _find_child_file(service, out_folder_id, "pair_map.json")
+    if pair_map_item:
+        pm_tmp = preview_dir / "_pair_map_dl.json"
+        try:
+            _download_drive_file(service, pair_map_item["id"], pm_tmp, int(pair_map_item.get("size") or 0))
+            pair_map = json.loads(pm_tmp.read_text(encoding="utf-8"))
+        except Exception:
+            pair_map = {}
+        finally:
+            pm_tmp.unlink(missing_ok=True)
+
     edit_script = SCRIPT_ROOT / "scripts" / "edit_lecture.py"
     has_gemini = bool(os.environ.get("GEMINI_API_KEY", "").strip()) and (not args.no_gemini)
     done_parts_dir = work_dir / "done_parts"
     if done_parts_dir.exists():
         shutil.rmtree(done_parts_dir, ignore_errors=True)
     done_parts_dir.mkdir(parents=True, exist_ok=True)
+    next_cam_dir = work_dir / "next_cam"
+    shutil.rmtree(next_cam_dir, ignore_errors=True)
     summary_results: List[Dict[str, Any]] = []
     import_links: List[str] = []
-    part_num = 0
     rendered_count = 0
     hf_offline_set = False
+    prefetch_executor = ThreadPoolExecutor(max_workers=1)
+    prefetch_fut = None
+    prefetch_grp_key = ""
 
-    # 5. Stream camera groups ONE group at a time
-    for gi, grp in enumerate(main_groups):
-        if args.max_parts > 0 and rendered_count >= args.max_parts:
-            print(f"[COLAB-BATCH] Reached --max-parts={args.max_parts}; stopping.")
-            break
+    def _prefetch_group(grp_items: List[Dict[str, Any]], dst_dir: pathlib.Path) -> List[pathlib.Path]:
+        # Separate Drive service instance per thread (google-api-python-client is NOT thread-safe!)
+        p_srv = _build_drive_service()
+        shutil.rmtree(dst_dir, ignore_errors=True)
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        out_ps: List[pathlib.Path] = []
+        for g_it in grp_items:
+            out_ps.append(_download_drive_file(p_srv, g_it["id"], dst_dir / g_it["name"], g_it["size_int"]))
+        return out_ps
 
-        cur_cam_dir = work_dir / "cur_cam"
-        tmp_render_dir = work_dir / "tmp_render"
-        local_out_dir = work_dir / "out"
-        shutil.rmtree(cur_cam_dir, ignore_errors=True)
-        shutil.rmtree(tmp_render_dir, ignore_errors=True)
-        shutil.rmtree(local_out_dir, ignore_errors=True)
-        cur_cam_dir.mkdir(parents=True, exist_ok=True)
-        local_out_dir.mkdir(parents=True, exist_ok=True)
+    # 5. Stream camera groups ONE group at a time (with zero-waste skip + Group i+1 background prefetch!)
+    try:
+        for gi, grp in enumerate(main_groups):
+            if args.max_parts > 0 and rendered_count >= args.max_parts:
+                print(f"[COLAB-BATCH] Reached --max-parts={args.max_parts}; stopping.")
+                break
 
-        grp_names = [g["name"] for g in grp]
-        grp_bytes = sum(g["size_int"] for g in grp)
-        grp_gb = grp_bytes / (1024 ** 3)
-        free_now_gb = shutil.disk_usage(work_dir).free / (1024 ** 3)
-        print(f"\n[GROUP {gi+1}/{len(main_groups)}] Downloading {grp_names} ({grp_gb:.2f} GB) | Free SSD: {free_now_gb:.1f} GB")
+            grp_names = [g["name"] for g in grp]
+            grp_key = "+".join(grp_names)
+            grp_bytes = sum(g["size_int"] for g in grp)
+            grp_gb = grp_bytes / (1024 ** 3)
 
-        local_cams: List[pathlib.Path] = []
-        upload_ok = False
-        try:
-            for g in grp:
-                local_cams.append(_download_drive_file(service, g["id"], cur_cam_dir / g["name"], g["size_int"]))
-
-            first_cam = local_cams[0]
-            cam_pr = probe_media(first_cam)
-            best: Optional[Tuple[float, int, Dict[str, Any]]] = None
-            if has_audio_stream(cam_pr):
-                cam_wav = wavs_dir / f"cam_{first_cam.stem}.wav"
-                extract_mono_wav(first_cam, cam_wav, sr=16000, max_sec=min(SYNC_SCAN_MAX_SEC, get_duration(cam_pr)))
-                for ti, t in enumerate(tabs):
-                    if t["matched"] or not t["wav"]:
-                        continue
-                    sc = compute_sync_and_drift(t["wav"], cam_wav, sr=16000)
-                    if sc.get("sync_confident"):
-                        score = float(sc.get("confidence_start", 0.0)) * float(sc.get("peak_ratio_start", 1.0))
-                        if best is None or score > best[0]:
-                            best = (score, ti, sc)
-                cam_wav.unlink(missing_ok=True)
-
-            if best is None:
-                print(f"  [WARN] No confident tablet match for {grp_names}; skipping.")
-                summary_results.append({"group": grp_names, "status": "unmatched"})
-                continue
-
-            _, ti, sc = best
-            tab = tabs[ti]
-            tab["matched"] = True
-            pair_id = tab["path"].stem
-            out_mp4_name = f"{pair_id}_edited.mp4"
-            part_num += 1
-
-            # Optional --only-part substring filter (e.g. re-render Part 3 ONLY!)
-            if args.only_part and args.only_part not in pair_id and not any(args.only_part in nm for nm in grp_names):
-                print(f"  [FILTER] Skipping {pair_id} (does not match --only-part={args.only_part!r})")
-                continue
-
-            # Resumable check strictly inside outputs/<slug> folder ID!
-            if not args.force_overwrite:
-                existing = _find_child_file(service, out_folder_id, out_mp4_name)
-                if existing and int(existing.get("size") or 0) > 1_000_000:
-                    url = f"https://drive.google.com/file/d/{existing['id']}/view"
-                    print(f"  [SKIP] Already uploaded & verified in Drive outputs folder: {out_mp4_name}")
-                    import_links.append(f"{pair_id}\t{url}")
-                    summary_results.append({"id": pair_id, "group": grp_names, "status": "skipped_exists", "url": url})
+            # Pre-download --only-part filter (0 bytes downloaded for skipped groups!)
+            if args.only_part:
+                op = args.only_part
+                pm_entry = pair_map.get(grp_key) or {}
+                mapped_pid = str(pm_entry.get("pair_id") or "")
+                cam_match = any(op in nm for nm in grp_names)
+                if mapped_pid and (op not in mapped_pid) and (not cam_match):
+                    print(f"[GROUP {gi+1}/{len(main_groups)}] [ZERO-DL SKIP] {grp_names} -> {mapped_pid} != --only-part={op!r}")
+                    continue
+                if (not mapped_pid) and op.upper().startswith("MVI_") and (not cam_match):
+                    print(f"[GROUP {gi+1}/{len(main_groups)}] [ZERO-DL SKIP] {grp_names} (no match for --only-part={op!r})")
                     continue
 
-            rendered_count += 1
-            local_out_mp4 = local_out_dir / out_mp4_name
-            lesson_title = f"الجزء {part_num}: {args.lesson_meta}" if args.lesson_meta else f"الجزء {part_num}"
-            cmd = [
-                sys.executable, "-u", str(edit_script),
-                "--config", str(cfg_path),
-                "--tablet", str(tab["path"]),
-                "--cam", *[str(p) for p in local_cams],
-                "--lesson-title", lesson_title,
-                "--profile", args.profile,
-                "--ccu-rate", str(args.ccu_rate),
-                "--temp-dir", str(tmp_render_dir),
-                "--out", str(local_out_mp4),
-            ]
-            if args.fps > 0:
-                cmd.extend(["--fps", str(args.fps)])
-            if args.lesson_meta:
-                cmd.extend(["--lesson-meta", args.lesson_meta])
-            if args.use_intro and intro_path is not None and part_num == 1:
-                cmd.extend(["--intro-video", str(intro_path)])
-            if not args.no_transcribe:
-                cmd.append("--transcribe")
-            if has_gemini and (not args.no_transcribe):
-                cmd.append("--gemini-analyze")
-            if args.pdf_warm:
-                cmd.append("--pdf-warm")
-            if args.skip_denoise:
-                cmd.append("--skip-denoise")
-            if args.reverb_rescue:
-                cmd.append("--reverb-rescue")
-
-            print(f"  [RENDER] {pair_id} (part {part_num}, sync={sc['offset_start_sec']:+.3f}s, conf={sc['confidence_start']})", flush=True)
-            t_r = time.time()
-            rc = subprocess.run(cmd).returncode
-            elapsed = round(time.time() - t_r, 1)
-
-            if rc == 0 and local_out_mp4.exists():
-                uploaded = _upload_sidecars_verified(service, local_out_mp4, out_folder_id, preview_dir)
-                upload_ok = True
-                mp4_url = uploaded[out_mp4_name]["url"]
-                import_links.append(f"{pair_id}\t{mp4_url}")
-                # Cache finished MP4 + SRT locally until --merge-final finishes!
-                if args.merge_final:
-                    shutil.move(str(local_out_mp4), str(done_parts_dir / out_mp4_name))
-                    srt_src = local_out_dir / f"{local_out_mp4.stem}.srt"
-                    if srt_src.exists():
-                        shutil.move(str(srt_src), str(done_parts_dir / srt_src.name))
-                qa_info = {}
-                qa_p = local_out_dir / f"{local_out_mp4.stem}_qa_report.json"
-                if qa_p.exists():
-                    try:
-                        qa_info = json.loads(qa_p.read_text(encoding="utf-8"))
-                    except Exception:
-                        qa_info = {}
-                if (not args.no_transcribe) and (not hf_offline_set):
-                    os.environ["HF_HUB_OFFLINE"] = "1"
-                    hf_offline_set = True
-                summary_results.append({
-                    "id": pair_id,
-                    "group": grp_names,
-                    "status": "ok",
-                    "exit_code": 0,
-                    "render_sec": elapsed,
-                    "uploaded_files": len(uploaded),
-                    "cuda_ok": f"{qa_info.get('cuda_segments_ok', 0)}/{qa_info.get('cuda_segments_total', 0)}",
-                    "cuda_fallbacks": qa_info.get("cuda_fallbacks", None),
-                    "cam_edge_clipped": (qa_info.get("cam_framing") or {}).get("edge_clipped", False),
-                    "qa_pass": (qa_info.get("gates") or {}).get("qa_pass", None),
-                    "url": mp4_url,
-                })
-                print(f"  [VERIFIED] {pair_id} | {elapsed}s | cuda_fb={qa_info.get('cuda_fallbacks')} | {len(uploaded)} files verified -> {mp4_url}", flush=True)
-            else:
-                summary_results.append({"id": pair_id, "group": grp_names, "status": "error", "exit_code": rc, "render_sec": elapsed})
-                print(f"  [ERROR] {pair_id} failed with rc={rc} after {elapsed}s (local output preserved for inspection!)", flush=True)
-        finally:
+            cur_cam_dir = work_dir / "cur_cam"
+            tmp_render_dir = work_dir / "tmp_render"
+            local_out_dir = work_dir / "out"
             shutil.rmtree(cur_cam_dir, ignore_errors=True)
             shutil.rmtree(tmp_render_dir, ignore_errors=True)
-            if upload_ok:
-                shutil.rmtree(local_out_dir, ignore_errors=True)
+            shutil.rmtree(local_out_dir, ignore_errors=True)
+            cur_cam_dir.mkdir(parents=True, exist_ok=True)
+            local_out_dir.mkdir(parents=True, exist_ok=True)
+
+            free_now_gb = shutil.disk_usage(work_dir).free / (1024 ** 3)
+            local_cams: List[pathlib.Path] = []
+            upload_ok = False
+            try:
+                if prefetch_fut is not None and prefetch_grp_key == grp_key:
+                    print(f"\n[GROUP {gi+1}/{len(main_groups)}] Collecting prefetched {grp_names} ({grp_gb:.2f} GB)...")
+                    pref_paths = prefetch_fut.result()
+                    prefetch_fut = None
+                    prefetch_grp_key = ""
+                    for pp in pref_paths:
+                        dst = cur_cam_dir / pp.name
+                        shutil.move(str(pp), str(dst))
+                        local_cams.append(dst)
+                else:
+                    if prefetch_fut is not None:
+                        try:
+                            prefetch_fut.result()
+                        except Exception:
+                            pass
+                        prefetch_fut = None
+                        prefetch_grp_key = ""
+                    print(f"\n[GROUP {gi+1}/{len(main_groups)}] Downloading {grp_names} ({grp_gb:.2f} GB) | Free SSD: {free_now_gb:.1f} GB")
+                    for g in grp:
+                        local_cams.append(_download_drive_file(service, g["id"], cur_cam_dir / g["name"], g["size_int"]))
+
+                first_cam = local_cams[0]
+                cam_pr = probe_media(first_cam)
+                best: Optional[Tuple[float, int, Dict[str, Any]]] = None
+                if has_audio_stream(cam_pr):
+                    cam_wav = wavs_dir / f"cam_{first_cam.stem}.wav"
+                    extract_mono_wav(first_cam, cam_wav, sr=16000, max_sec=min(SYNC_SCAN_MAX_SEC, get_duration(cam_pr)))
+                    for ti, t in enumerate(tabs):
+                        if t["matched"] or not t["wav"]:
+                            continue
+                        sc = compute_sync_and_drift(t["wav"], cam_wav, sr=16000)
+                        if sc.get("sync_confident"):
+                            score = float(sc.get("confidence_start", 0.0)) * float(sc.get("peak_ratio_start", 1.0))
+                            if best is None or score > best[0]:
+                                best = (score, ti, sc)
+                    cam_wav.unlink(missing_ok=True)
+
+                if best is None:
+                    print(f"  [WARN] No confident tablet match for {grp_names}; skipping.")
+                    summary_results.append({"group": grp_names, "status": "unmatched"})
+                    continue
+
+                _, ti, sc = best
+                tab = tabs[ti]
+                tab["matched"] = True
+                pair_id = tab["path"].stem
+                part_num = ti + 1
+                out_mp4_name = f"{pair_id}_edited.mp4"
+                pair_map[grp_key] = {"pair_id": pair_id, "part_num": part_num}
+
+                if args.only_part and args.only_part not in pair_id and not any(args.only_part in nm for nm in grp_names):
+                    print(f"  [FILTER] Skipping {pair_id} (does not match --only-part={args.only_part!r})")
+                    continue
+
+                # Resumable check strictly inside outputs/<slug> folder ID!
+                if not args.force_overwrite:
+                    existing = _find_child_file(service, out_folder_id, out_mp4_name)
+                    if existing and int(existing.get("size") or 0) > 1_000_000:
+                        url = f"https://drive.google.com/file/d/{existing['id']}/view"
+                        print(f"  [SKIP] Already uploaded & verified in Drive outputs folder: {out_mp4_name}")
+                        import_links.append(f"{pair_id}\t{url}")
+                        summary_results.append({"id": pair_id, "group": grp_names, "status": "skipped_exists", "url": url})
+                        continue
+
+                # Launch background prefetch for Group i+1 ONLY during multi-part runs!
+                if (not args.only_part) and (gi + 1 < len(main_groups)) and (args.max_parts == 0 or (rendered_count + 1) < args.max_parts):
+                    nxt_grp = main_groups[gi + 1]
+                    prefetch_grp_key = "+".join(g["name"] for g in nxt_grp)
+                    print(f"  [PREFETCH] Overlapping download of Group {gi+2}/{len(main_groups)} ({[g['name'] for g in nxt_grp]}) in background!", flush=True)
+                    prefetch_fut = prefetch_executor.submit(_prefetch_group, nxt_grp, next_cam_dir)
+
+                rendered_count += 1
+                local_out_mp4 = local_out_dir / out_mp4_name
+                lesson_title = f"الجزء {part_num}: {args.lesson_meta}" if args.lesson_meta else f"الجزء {part_num}"
+                cmd = [
+                    sys.executable, "-u", str(edit_script),
+                    "--config", str(cfg_path),
+                    "--tablet", str(tab["path"]),
+                    "--cam", *[str(p) for p in local_cams],
+                    "--lesson-title", lesson_title,
+                    "--profile", args.profile,
+                    "--ccu-rate", str(args.ccu_rate),
+                    "--temp-dir", str(tmp_render_dir),
+                    "--out", str(local_out_mp4),
+                ]
+                if args.fps > 0:
+                    cmd.extend(["--fps", str(args.fps)])
+                if args.lesson_meta:
+                    cmd.extend(["--lesson-meta", args.lesson_meta])
+                if args.use_intro and intro_path is not None and part_num == 1:
+                    cmd.extend(["--intro-video", str(intro_path)])
+                if not args.no_transcribe:
+                    cmd.append("--transcribe")
+                if has_gemini and (not args.no_transcribe):
+                    cmd.append("--gemini-analyze")
+                if args.pdf_warm:
+                    cmd.append("--pdf-warm")
+                if args.skip_denoise:
+                    cmd.append("--skip-denoise")
+                if args.reverb_rescue:
+                    cmd.append("--reverb-rescue")
+
+                print(f"  [RENDER] {pair_id} (part {part_num}, sync={sc['offset_start_sec']:+.3f}s, conf={sc['confidence_start']})", flush=True)
+                t_r = time.time()
+                rc = subprocess.run(cmd).returncode
+                elapsed = round(time.time() - t_r, 1)
+
+                if rc == 0 and local_out_mp4.exists():
+                    uploaded = _upload_sidecars_verified(service, local_out_mp4, out_folder_id, preview_dir)
+                    upload_ok = True
+                    mp4_url = uploaded[out_mp4_name]["url"]
+                    import_links.append(f"{pair_id}\t{mp4_url}")
+                    if args.merge_final:
+                        shutil.move(str(local_out_mp4), str(done_parts_dir / out_mp4_name))
+                        srt_src = local_out_dir / f"{local_out_mp4.stem}.srt"
+                        if srt_src.exists():
+                            shutil.move(str(srt_src), str(done_parts_dir / srt_src.name))
+                    qa_info = {}
+                    qa_p = local_out_dir / f"{local_out_mp4.stem}_qa_report.json"
+                    if qa_p.exists():
+                        try:
+                            qa_info = json.loads(qa_p.read_text(encoding="utf-8"))
+                        except Exception:
+                            qa_info = {}
+                    if (not args.no_transcribe) and (not hf_offline_set):
+                        os.environ["HF_HUB_OFFLINE"] = "1"
+                        hf_offline_set = True
+                    summary_results.append({
+                        "id": pair_id,
+                        "group": grp_names,
+                        "status": "ok",
+                        "exit_code": 0,
+                        "render_sec": elapsed,
+                        "uploaded_files": len(uploaded),
+                        "cuda_ok": f"{qa_info.get('cuda_segments_ok', 0)}/{qa_info.get('cuda_segments_total', 0)}",
+                        "cuda_fallbacks": qa_info.get("cuda_fallbacks", None),
+                        "idea_a": qa_info.get("idea_a_opaque_plate", None),
+                        "cam_framing": (qa_info.get("cam_framing") or {}).get("mode", ""),
+                        "cam_edge_clipped": (qa_info.get("cam_framing") or {}).get("edge_clipped", False),
+                        "qa_pass": (qa_info.get("gates") or {}).get("qa_pass", None),
+                        "url": mp4_url,
+                    })
+                    print(f"  [VERIFIED] {pair_id} | {elapsed}s | cuda_fb={qa_info.get('cuda_fallbacks')} | ideaA={qa_info.get('idea_a_opaque_plate')} | face={(qa_info.get('cam_framing') or {}).get('mode')} | {len(uploaded)} files -> {mp4_url}", flush=True)
+                    if args.only_part:
+                        print(f"  [ONLY-PART] Finished target '{args.only_part}' — stopping loop early (0 extra downloads!).", flush=True)
+                        break
+                else:
+                    summary_results.append({"id": pair_id, "group": grp_names, "status": "error", "exit_code": rc, "render_sec": elapsed})
+                    print(f"  [ERROR] {pair_id} failed with rc={rc} after {elapsed}s (local output preserved for inspection!)", flush=True)
+            finally:
+                shutil.rmtree(cur_cam_dir, ignore_errors=True)
+                shutil.rmtree(tmp_render_dir, ignore_errors=True)
+                if upload_ok:
+                    shutil.rmtree(local_out_dir, ignore_errors=True)
+    finally:
+        prefetch_executor.shutdown(wait=False)
+        shutil.rmtree(next_cam_dir, ignore_errors=True)
+
+    # Persist pair_map.json to Drive outputs/<slug>/
+    if pair_map:
+        pm_local = preview_dir / "pair_map.json"
+        pm_local.write_text(json.dumps(pair_map, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            _upload_verified(service, pm_local, out_folder_id, replace_existing=True)
+        except Exception as exc:
+            print(f"[WARN] pair_map.json upload skipped: {exc}", flush=True)
 
     # Optional: losslessly merge all completed *_edited.mp4 parts into ONE single FULL lecture video!
     merged_info = None
@@ -867,7 +952,7 @@ def main() -> None:
     links_txt = preview_dir / "mutafoq_import_links.txt"
     links_txt.write_text("\n".join(import_links) if import_links else "No completed uploads.", encoding="utf-8")
     summary = {
-        "version": "V4.3",
+        "version": "V4.4",
         "drive_folder_id": folder_id,
         "outputs_folder_id": out_folder_id,
         "outputs_folder_url": f"https://drive.google.com/drive/folders/{out_folder_id}",
@@ -888,7 +973,7 @@ def main() -> None:
     flag_name = "DONE_WITH_ERRORS.txt" if has_errors else "DONE.txt"
     flag_lines = [
         f"STATUS: {'DONE_WITH_ERRORS' if has_errors else 'ALL_DONE'}",
-        f"VERSION: V4.3 | TEACHER: {args.teacher_slug}",
+        f"VERSION: V4.4 | TEACHER: {args.teacher_slug}",
         f"BATCH_WALL: {batch_wall_s:.1f}s ({batch_wall_s/60:.1f} min) | CCU_E2E_EST: {ccu_e2e_est} @ {args.ccu_rate}/hr",
         f"OUTPUTS: https://drive.google.com/drive/folders/{out_folder_id}",
         "",
