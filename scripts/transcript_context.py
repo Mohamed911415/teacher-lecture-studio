@@ -168,6 +168,7 @@ if os.name == "nt":
                     except Exception:
                         pass
 
+import inspect, time
 import ctranslate2, numpy as np
 from faster_whisper import WhisperModel
 
@@ -211,11 +212,14 @@ last_err = None
 chosen = None
 segs_list = None
 info = None
+wh_timings = {"load_sec": 0.0, "transcribe_sec": 0.0}
 for m_name, dev, ctype in attempts:
     if dev == "cpu" and last_err is not None:
         print(f"[WARN] CUDA Whisper FAILED ({last_err}); falling back to CPU {m_name}/{ctype}!", file=sys.stderr)
     try:
+        _tl = time.perf_counter()
         model = WhisperModel(m_name, device=dev, compute_type=ctype)
+        wh_timings["load_sec"] = round(time.perf_counter() - _tl, 2)
         used_batched = False
         anti_loop = {
             "condition_on_previous_text": False,
@@ -223,36 +227,27 @@ for m_name, dev, ctype in attempts:
             "no_repeat_ngram_size": 3,
             "hallucination_silence_threshold": 1.5,
         }
+        _tt = time.perf_counter()
         try:
             from faster_whisper import BatchedInferencePipeline
             pipe = BatchedInferencePipeline(model=model)
             bsz = (req_bsz_i if req_bsz_i > 0 else 10) if dev == "cuda" else 4
-            try:
-                segs, info = pipe.transcribe(
-                    audio, language="ar", batch_size=bsz, beam_size=1,
-                    vad_filter=True, word_timestamps=False,
-                    initial_prompt=prompt or None, **anti_loop,
-                )
-            except TypeError:
-                segs, info = pipe.transcribe(
-                    audio, language="ar", batch_size=bsz, beam_size=1,
-                    vad_filter=True, word_timestamps=False,
-                    initial_prompt=prompt or None,
-                )
+            sig_p = inspect.signature(pipe.transcribe).parameters
+            kw_p = {k: v for k, v in anti_loop.items() if k in sig_p}
+            segs, info = pipe.transcribe(
+                audio, language="ar", batch_size=bsz, beam_size=1,
+                vad_filter=True, word_timestamps=False,
+                initial_prompt=prompt or None, **kw_p,
+            )
             used_batched = True
         except Exception:
-            try:
-                segs, info = model.transcribe(
-                    audio, language="ar", beam_size=1,
-                    vad_filter=True, word_timestamps=False,
-                    initial_prompt=prompt or None, **anti_loop,
-                )
-            except TypeError:
-                segs, info = model.transcribe(
-                    audio, language="ar", beam_size=1,
-                    vad_filter=True, word_timestamps=False,
-                    initial_prompt=prompt or None,
-                )
+            sig_m = inspect.signature(model.transcribe).parameters
+            kw_m = {k: v for k, v in anti_loop.items() if k in sig_m}
+            segs, info = model.transcribe(
+                audio, language="ar", beam_size=1,
+                vad_filter=True, word_timestamps=False,
+                initial_prompt=prompt or None, **kw_m,
+            )
         # Filter degenerate single-word repetition loops if any slip through
         items = []
         for s in segs:
@@ -263,6 +258,7 @@ for m_name, dev, ctype in attempts:
             if len(words) >= 12 and (len(set(w.lower() for w in words)) / len(words)) < 0.22:
                 continue
             items.append({"start": round(float(s.start), 2), "end": round(float(s.end), 2), "text": txt})
+        wh_timings["transcribe_sec"] = round(time.perf_counter() - _tt, 2)
         chosen = (m_name, dev, ctype + ("-batched" if used_batched else ""))
         segs_list = items
         break
@@ -275,7 +271,7 @@ if chosen is None:
 
 m_name, dev, ctype = chosen
 with open(out_json, "w", encoding="utf-8") as f:
-    json.dump({"language": info.language, "device": dev, "compute_type": ctype, "model": m_name, "segments": segs_list}, f, ensure_ascii=False, indent=2)
+    json.dump({"language": info.language, "device": dev, "compute_type": ctype, "model": m_name, "timings": wh_timings, "segments": segs_list}, f, ensure_ascii=False, indent=2)
 print(f"OK {dev} {m_name} {len(segs_list)}")
 """
     try:
