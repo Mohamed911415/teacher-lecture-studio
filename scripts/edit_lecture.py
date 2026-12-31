@@ -33,6 +33,7 @@ from audio_pipeline import (
     compute_sync_and_drift_fast,
     denoise_audio,
     estimate_snr_db,
+    extract_dual_wav,
     extract_mono_wav,
     fused_align_and_broadcast,
     get_duration,
@@ -40,6 +41,7 @@ from audio_pipeline import (
     has_audio_stream,
     map_source_to_output_time,
     measure_loudness,
+    measure_loudness_fast,
     probe_media,
     run_cmd,
     splice_pcm_edl,
@@ -346,8 +348,8 @@ def _auto_detect_cam_face_crop(
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Aspect-ratio-agnostic YuNet FaceDetectorYN auto-framing (zero Stage 6 cost!).
     Supports BOTH current landscape cam_box (AR >= 1.0) AND future vertical/portrait
-    sidebar cam_box (AR < 1.0). Respects explicit manual cam_crop override."""
-    if existing_crop and existing_crop.get("enabled") and not existing_crop.get("auto_face_crop"):
+    sidebar cam_box (AR < 1.0). Default-ON unless lock_manual_crop=True."""
+    if existing_crop and existing_crop.get("lock_manual_crop"):
         return existing_crop, {"mode": "manual", "detections": 0, "edge_clipped": False}
     if disable or cam_dur <= 1.0 or not cam_vinfo.get("width") or not cam_vinfo.get("height"):
         return existing_crop, {"mode": "fallback_center", "detections": 0, "edge_clipped": False, "reason": "disabled_or_short"}
@@ -433,10 +435,13 @@ def _auto_detect_cam_face_crop(
         crop_h = max(int(round(0.55 * rh)), int(round(bot - top)))
         crop_h = min(rh, crop_h)
         crop_w = int(round(crop_h * target_ar))
+        clamped_w = False
         if crop_w > rw:
+            clamped_w = True
             crop_w = rw
             crop_h = min(rh, int(round(crop_w / target_ar)))
-        cy = 0.5 * (top + bot)
+        # Top-anchor when portrait source is clamped to landscape height so hijab crown is never clipped!
+        cy = (top + 0.5 * crop_h) if clamped_w else (0.5 * (top + bot))
     else:
         # Future portrait / vertical sidebar cam box (head-to-torso framing, generous lower body margin)
         top = y0_p10 - 0.65 * fh
@@ -712,8 +717,7 @@ def _render_segment_cuda_v4(
     cam_rings = assets.get("cam_rings") or []
     tab_r = int(tab_box.get("r", 18))
     use_idea_a = (
-        (not pdf_warm)
-        and (ch_idx < len(frames_op))
+        (ch_idx < len(frames_op))
         and (tab_oy >= tab_r or tab_ox >= tab_r)
         and (tablet_only or (ch_idx < len(cam_rings) and cam_rings[ch_idx] is not None))
     )
@@ -733,9 +737,10 @@ def _render_segment_cuda_v4(
     ])
     next_idx = 1
     if use_idea_a:
+        warm_tint = ",drawbox=x=0:y=0:w=iw:h=ih:color=0xEBDCAF@0.07:t=fill" if pdf_warm else ""
         fc: List[str] = [
             f"[0:v]setpts=PTS-STARTPTS,scale_cuda={tab_fw}:{tab_fh}:format=nv12,"
-            f"hwdownload,format=nv12,format=yuv420p,fps={fps}[tab]",
+            f"hwdownload,format=nv12,format=yuv420p,fps={fps}{warm_tint}[tab]",
         ]
     else:
         fc = [
@@ -770,14 +775,14 @@ def _render_segment_cuda_v4(
         bg_idx = next_idx
         cmd.extend(["-i", str(frames_op[ch_idx])])
         next_idx += 1
-        fc.append(f"[{bg_idx}:v]format=yuv420p,loop=loop=-1:size=1:start=0,setpts=N/{fps}/TB[bg]")
+        fc.append(f"[{bg_idx}:v]scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,loop=loop=-1:size=1:start=0,setpts=N/{fps}/TB[bg]")
         fc.append(f"[bg][tab]overlay={tab_px}:{tab_py}:format=yuv420:shortest=1[s0]")
         if not tablet_only:
             ring_idx = next_idx
             cmd.extend(["-i", str(cam_rings[ch_idx])])
             next_idx += 1
             fc.append(f"[s0][cam]overlay={cam_box['x']}:{cam_box['y']}:format=yuv420:eof_action=repeat[s1]")
-            fc.append(f"[{ring_idx}:v]format=yuva420p,loop=loop=-1:size=1:start=0,setpts=N/{fps}/TB[cring]")
+            fc.append(f"[{ring_idx}:v]scale=out_color_matrix=bt709:out_range=tv,format=yuva420p,loop=loop=-1:size=1:start=0,setpts=N/{fps}/TB[cring]")
             fc.append(f"[s1][cring]overlay={cam_box['x']}:{cam_box['y']}:format=yuv420:shortest=1[s2]")
         else:
             fc.append("[s0]null[s2]")
@@ -789,7 +794,7 @@ def _render_segment_cuda_v4(
             cur_v = "s1"
         else:
             cur_v = "s0"
-        fc.append(f"[{ov_idx}:v]format=yuva420p,loop=loop=-1:size=1:start=0,setpts=N/{fps}/TB[ov]")
+        fc.append(f"[{ov_idx}:v]scale=out_color_matrix=bt709:out_range=tv,format=yuva420p,loop=loop=-1:size=1:start=0,setpts=N/{fps}/TB[ov]")
         fc.append(f"[{cur_v}][ov]overlay=0:0:format=yuv420:shortest=1[s2]")
 
     fc.append(
@@ -969,8 +974,8 @@ def main() -> None:
     req_profile = args.profile or defs.get("profile", "fast-h264-gpu")
     fps = args.fps or int(defs.get("fps", 25))
     gop = int(defs.get("gop", 250))
-    audio_br_raw = defs.get("audio_bitrate", "128k")
-    audio_br = f"{max(128, _parse_audio_br_kbps(audio_br_raw))}k"
+    audio_br_raw = defs.get("audio_bitrate", "192k")
+    audio_br = f"{max(192, _parse_audio_br_kbps(audio_br_raw))}k"
     pdf_warm = bool(args.pdf_warm or defs.get("pdf_warm", False))
     do_trim = (not args.no_silence_trim) and bool(defs.get("silence_trim", True))
     do_motion = do_trim and (not args.no_motion_aware)
@@ -1037,7 +1042,7 @@ def main() -> None:
         timings["stage1_probe"] = round(time.time() - ts, 2)
         print(
             f"[1/7] Dur: {raw_tab_dur:.2f}s | HW: {hw['profile_name']} ({hw['cpu_count']} vCPU, transpose_cuda={hw['has_transpose_cuda']}) "
-            f"| Encoder: {used_profile} (CUDA zero-copy: {bool(tab_dec)}) | {timings['stage1_probe']}s"
+            f"| Encoder: {used_profile} (Hybrid CUDA: {bool(tab_dec)}) | {timings['stage1_probe']}s"
         )
 
         # 2. Windowed Fast Dual-Gate Sync (~3s!)
@@ -1086,18 +1091,26 @@ def main() -> None:
             pre_ov = render_assets(cfg, args.lesson_title, args.lesson_meta, work / "ov_pre", tablet_only=tablet_only, pdf_warm=pdf_warm, chapters=None, render_intro_outro=False)
             lt_png = pre_ov.get("intro_lower_third")
 
-        # 4. ZERO-STALL PHASE 1 DAG: [SNR-Gated 1-Pass Audio || GOP Motion Scan || Polished Intro || Overlapped GPU Whisper!]
+        # 4. ZERO-STALL PHASE 1 DAG: 1-pass pure PCM demux (zero .MOV contention!) -> [Audio DSP || CUDA Motion || Intro || GPU Whisper!]
         max_audio_sec = raw_tab_dur if (args.preview > 0 or raw_tab_dur < get_duration(tab_probe) - 1.0) else None
+        raw_src_48k = work / "raw_src_48k.wav"
         raw_whisper_src_wav = work / "whisper_src_16k.wav"
-        raw_intro_dur_est = get_duration(probe_media(args.intro_video)) if use_intro_video else 0.0
-
         p1_times: Dict[str, float] = {}
+
+        _td = time.time()
+        extract_dual_wav(
+            chosen_src, raw_src_48k,
+            dst_16k=(raw_whisper_src_wav if args.transcribe else None),
+            max_16k_sec=(raw_tab_dur + 5.0 if chosen_label == "cam" else raw_tab_dur),
+        )
+        p1_times["demux_wav_sec"] = round(time.time() - _td, 2)
+        print(f"      [DEMUX] 1-pass raw WAVs ready in {p1_times['demux_wav_sec']}s (0 duplicate .MOV reads!)")
 
         def _audio_task():
             _t = time.time()
             try:
                 return fused_align_and_broadcast(
-                    chosen_src, work / "master_dyn_48k.wav", sync_info, chosen_label, raw_tab_dur, chosen_snr, work,
+                    raw_src_48k, work / "master_dyn_48k.wav", sync_info, chosen_label, raw_tab_dur, chosen_snr, work,
                     skip_denoise=args.skip_denoise, force_denoise=args.force_denoise, reverb_rescue=args.reverb_rescue,
                     df_workers=hw["df_workers"], tp=-3.0,
                 )
@@ -1136,8 +1149,6 @@ def main() -> None:
                 return None
             _t = time.time()
             try:
-                # Extract clean 16k WAV (fast!) and run anti-hallucination Batched GPU Whisper right now!
-                extract_mono_wav(chosen_src, raw_whisper_src_wav, sr=16000, max_sec=(raw_tab_dur + 5.0 if chosen_label == "cam" else raw_tab_dur))
                 prompt_hint = f"{cfg.get('teacher_name','')} {cfg.get('subject','')} {args.lesson_title} noun verb adjective vocabulary expressions prefixes suffixes exercises"
                 return run_local_whisper(
                     raw_whisper_src_wav, work / "_wh", "body", prompt=prompt_hint,
@@ -1255,25 +1266,40 @@ def main() -> None:
         )
         timings["stage5_overlays"] = round(time.time() - ts, 2)
 
-        # 6. OVERLAP final AAC encode + post-AAC -vn loudness QA WITH W=4 Pure Zero-Copy CUDA video rendering!!
+        # 6. OVERLAP final AAC encode (192k, fast coder, bounded TP retry) + fast ebur128 QA WITH CUDA video rendering!
         ts = time.time()
         final_m4a = work / "final_audio.m4a"
-        aac_result: Dict[str, Any] = {}
+        aac_result: Dict[str, Any] = {"retry_applied": False, "trim_db": 0.0}
 
         def _aac_and_loudness_worker() -> None:
             run_cmd([
                 "ffmpeg", "-y", "-i", str(final_pcm_wav),
-                "-c:a", "aac", "-b:a", audio_br, "-ac", "1", "-ar", "48000",
-                "-af", "aresample=async=1:first_pts=0", str(final_m4a),
+                "-c:a", "aac", "-aac_coder", "fast", "-b:a", audio_br, "-ac", "1", "-ar", "48000",
+                str(final_m4a),
             ])
-            aac_result["loud"] = measure_loudness(final_m4a, target_lufs=-14.0, tp=-3.0, lra=7.0)
+            loud = measure_loudness_fast(final_m4a)
+            if loud["tp"] > -0.85:
+                max_safe_trim = max(0.0, loud["lufs"] - (-15.1))
+                needed_trim = max(0.0, loud["tp"] - (-1.2))
+                trim_db = round(min(needed_trim, max_safe_trim), 2)
+                if trim_db >= 0.15:
+                    run_cmd([
+                        "ffmpeg", "-y", "-i", str(final_pcm_wav),
+                        "-af", f"volume=-{trim_db:.2f}dB",
+                        "-c:a", "aac", "-aac_coder", "fast", "-b:a", audio_br, "-ac", "1", "-ar", "48000",
+                        str(final_m4a),
+                    ])
+                    loud = measure_loudness_fast(final_m4a)
+                    aac_result["retry_applied"] = True
+                    aac_result["trim_db"] = trim_db
+            aac_result["loud"] = loud
 
         aac_thread = threading.Thread(target=_aac_and_loudness_worker, daemon=True)
         aac_thread.start()
 
         n_workers = hw["cuda_workers"] if use_cuda_pipe else hw["cpu_fallback_sem"]
         cpu_fb_sem = threading.Semaphore(hw["cpu_fallback_sem"])
-        print(f"[6/7] Pure Zero-Copy CUDA compositing ({len(edl)} segs, W={n_workers}, cuvid={tab_dec}/{cam_dec}) + overlapped AAC/QA...")
+        print(f"[6/7] Hybrid CUDA + Idea A compositing ({len(edl)} segs, W={n_workers}, cuvid={tab_dec}/{cam_dec}) + overlapped 192k AAC/ebur128...")
         v_parts: List[pathlib.Path] = []
         if use_intro_video and intro_v_real is not None:
             v_parts.append(intro_v_real)
@@ -1458,10 +1484,10 @@ def main() -> None:
         ccu_rate = float(args.ccu_rate) if args.ccu_rate > 0 else (1.32 if hw.get("hw_tier") == "t4_std" else (2.17 if hw.get("hw_tier") == "t4_highram" else 0.0))
         render_sec_total = round(time.time() - t0, 2)
         report = {
-            "version": "V4.3",
+            "version": "V4.4",
             "git_sha": _short_git_sha(),
             "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "teacher_slug": str(cfg.get("slug") or cfg.get("brand_name") or ""),
+            "teacher_slug": str(cfg.get("teacher_id") or cfg.get("slug") or cfg.get("brand_name") or ""),
             "hw_profile": hw["profile_name"],
             "hw_tier": hw.get("hw_tier", hw["profile_name"]),
             "vcpus": hw["cpu_count"],
@@ -1481,6 +1507,8 @@ def main() -> None:
             "cam_framing": cam_framing_meta,
             "cam_flashes": cam_flashes,
             "audio_mute_holes": audio_mute_holes,
+            "aac_retry_applied": bool(aac_result.get("retry_applied", False)),
+            "aac_trim_db": float(aac_result.get("trim_db", 0.0)),
             "qa_windows_sec": {"video_starts": w_starts, "audio_starts": aud_starts},
             "used_design_plate": bool(assets["used_plate"]),
             "intro_video_used": bool(use_intro_video),
@@ -1494,6 +1522,8 @@ def main() -> None:
             "render_time_sec": render_sec_total,
             "timings_sec": timings,
             "phase1_breakdown_sec": p1_times,
+            "audio_sub_timings": audio_info.get("sub_timings"),
+            "whisper_timings": (wh_raw or {}).get("timings"),
             "tablet_info": tab_vinfo,
             "audio_source": chosen_label,
             "audio_snr": src_snr,
@@ -1516,13 +1546,13 @@ def main() -> None:
         }
         (out_mp4.parent / f"{stem}_qa_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         md_lines = [
-            f"# QA Report (V4.3 Turbo Zero-Flash CUDA) — `{out_mp4.name}`",
+            f"# QA Report (V4.4 Turbo Hybrid CUDA + Idea A) — `{out_mp4.name}`",
             f"- **Result:** {'✅ PASS' if qa_pass else '⚠️ REVIEW NEEDED'} | **CUDA OK:** `{cuda_ok_count}/{total_segs}` (fallbacks=`{cuda_fallbacks}`, ideaA=`{idea_a_used}`) | **Flashes:** `{cam_flashes}` | **Holes:** `{audio_mute_holes}`",
-            f"- **Render Time:** **`{report['render_time_sec']}s`** (`{timings}`) | **Phase1:** `{p1_times}`",
+            f"- **Render Time:** **`{report['render_time_sec']}s`** (`{timings}`) | **Phase1:** `{p1_times}` | **AudSub:** `{audio_info.get('sub_timings')}` | **WhSub:** `{(wh_raw or {}).get('timings')}`",
             f"- **HW / Cost:** `{report['hw_tier']}` (`{hw['cpu_count']} vCPU`) | `concat={concat_mode}` | `motion={motion_backend}` | `CCU≈{report['ccu_compute_est']}`",
             f"- **Cam Framing:** `{cam_framing_meta.get('mode')}` | detections=`{cam_framing_meta.get('detections')}` | edge_clipped=`{cam_framing_meta.get('edge_clipped')}`",
             f"- **Duration / Size / Bitrate:** `{final_dur:.1f}s` | `{final_size_mb:.2f} MB` | `{report['avg_bitrate_kbps']} kbps`",
-            f"- **Final Post-AAC Loudness ({audio_br}):** `{final_loud['lufs']:.2f} LUFS` (`{'PASS' if lufs_pass else 'FAIL'}`) | **TP:** `{final_loud['tp']:.2f} dBTP` (`{'PASS' if tp_pass else 'FAIL'}`)",
+            f"- **Final Post-AAC Loudness ({audio_br}, retry={report['aac_retry_applied']}):** `{final_loud['lufs']:.2f} LUFS` (`{'PASS' if lufs_pass else 'FAIL'}`) | **TP:** `{final_loud['tp']:.2f} dBTP` (`{'PASS' if tp_pass else 'FAIL'}`)",
             f"- **Denoiser:** `{dn_info['engine']}` | **Linear Mode:** `{audio_info['linear_mode']}`",
             f"- **Sync:** `{sync_info['offset_start_sec']:+.4f}s` (conf `{sync_info['confidence_start']}`, ratio `{sync_info.get('peak_ratio_start', 0)}`, drift `{sync_info['drift_ms']:+.1f}ms`)",
             f"- **EDL:** `cuts={trim_stats['dead_air_cuts']}`, `kept_draw={trim_stats['drawing_kept']}`, `saved={trim_stats['saved_sec']}s` | **Chapters:** `{report['chapters_count']}`",
