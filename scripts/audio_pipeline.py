@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -74,8 +75,9 @@ def get_video_stream_info(probe: Dict[str, Any]) -> Dict[str, Any]:
                 "is_vfr": is_vfr,
                 "pix_fmt": str(s.get("pix_fmt", "")).lower(),
                 "color_range": str(s.get("color_range", "")).lower(),
+                "color_space": str(s.get("color_space", "")).lower(),
             }
-    return {"width": 0, "height": 0, "r_fps": 0.0, "avg_fps": 0.0, "is_vfr": False, "pix_fmt": "", "color_range": ""}
+    return {"width": 0, "height": 0, "r_fps": 0.0, "avg_fps": 0.0, "is_vfr": False, "pix_fmt": "", "color_range": "", "color_space": ""}
 
 
 def extract_mono_wav(src: str | pathlib.Path, dst: pathlib.Path, sr: int = 48000, max_sec: Optional[float] = None, start_sec: float = 0.0) -> None:
@@ -89,6 +91,45 @@ def extract_mono_wav(src: str | pathlib.Path, dst: pathlib.Path, sr: int = 48000
         cmd.extend(["-t", f"{max_sec:.3f}"])
     cmd.append(str(dst))
     run_cmd(cmd)
+
+
+def extract_dual_wav(
+    src: str | pathlib.Path,
+    dst_48k: pathlib.Path,
+    dst_16k: Optional[pathlib.Path] = None,
+    max_16k_sec: Optional[float] = None,
+) -> None:
+    """Single zero-filter demux pass reading raw .MOV/.txt ONCE to emit 48k WAV (and optional 16k Whisper WAV)."""
+    cmd = ["ffmpeg", "-y"]
+    if str(src).lower().endswith(".txt"):
+        cmd.extend(["-f", "concat", "-safe", "0"])
+    cmd.extend(["-i", str(src), "-vn", "-ac", "1", "-ar", "48000", "-c:a", "pcm_s16le", str(dst_48k)])
+    if dst_16k is not None:
+        if max_16k_sec is not None:
+            cmd.extend(["-t", f"{max_16k_sec:.3f}"])
+        cmd.extend(["-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(dst_16k)])
+    run_cmd(cmd)
+
+
+def measure_loudness_fast(path: str | pathlib.Path) -> Dict[str, Any]:
+    """Fast ebur128=peak=true loudness & true-peak check (~5-8x faster than 192 kHz loudnorm)."""
+    p = run_cmd([
+        "ffmpeg", "-hide_banner", "-nostats", "-i", str(path), "-vn",
+        "-af", "ebur128=peak=true", "-f", "null", "-",
+    ])
+    err = p.stderr or ""
+    mi = re.search(r"Integrated loudness:\s*I:\s*(-?[\d.]+)\s*LUFS", err)
+    ml = re.search(r"Loudness range:\s*LRA:\s*(-?[\d.]+)\s*LU", err)
+    mp = re.search(r"Peak:\s*(-?[\d.]+)\s*dBFS", err)
+    if mi and mp:
+        return {
+            "lufs": float(mi.group(1)),
+            "tp": float(mp.group(1)),
+            "lra": float(ml.group(1)) if ml else 0.0,
+            "thresh": 0.0,
+            "offset": 0.0,
+        }
+    return measure_loudness(path, target_lufs=-14.0, tp=-3.0, lra=7.0)
 
 
 def compute_sync_and_drift_fast(
@@ -576,10 +617,11 @@ def fused_align_and_broadcast(
         "equalizer=f=300:t=q:w=1.2:g=-2.0,"
         "equalizer=f=3200:t=q:w=1.0:g=2.0,"
         "deesser=i=0.35:m=0.5:f=0.5:s=o,"
-        "acompressor=threshold=-20dB:ratio=3.5:attack=15:release=220:makeup=6dB,"
-        "aresample=192000,alimiter=limit=0.68:attack=3:release=40:level=disabled,aresample=48000"
+        "acompressor=threshold=-20dB:ratio=3.5:attack=15:release=220:makeup=0dB"
     )
     pre_norm = work_dir / "_pre_norm.wav"
+    sub_t: Dict[str, Any] = {"pass1_sec": 0.0, "pass2_sec": 0.0, "post_adj_ran": False}
+    _tp1 = time.time()
 
     if clean_mic or skip_denoise:
         dn_info = {
@@ -644,6 +686,7 @@ def fused_align_and_broadcast(
             }
         else:
             m1 = measure_loudness(pre_norm, target_lufs=target_lufs, tp=tp, lra=lra)
+    sub_t["pass1_sec"] = round(time.time() - _tp1, 2)
 
     needed_gain = target_lufs - m1["lufs"]
     use_linear = (m1["tp"] + needed_gain) <= (tp + 0.1)
@@ -658,22 +701,36 @@ def fused_align_and_broadcast(
             "output_lufs": round(m1["lufs"] + needed_gain, 2),
             "output_tp": round(m1["tp"] + needed_gain, 2),
             "output_lra": round(m1["lra"], 2),
+            "sub_timings": sub_t,
         }
 
-    # Dynamic loudnorm fallback when linear headroom would clip TP
+    # Dynamic loudnorm fallback with inline JSON (eliminates Pass 3 completely!)
+    _tp2 = time.time()
     loudnorm_p2 = (
         f"loudnorm=I={target_lufs}:TP={tp}:LRA={lra}:"
         f"measured_I={m1['lufs']}:measured_TP={m1['tp']}:"
         f"measured_LRA={m1['lra']}:measured_thresh={m1['thresh']}:"
-        f"offset={m1['offset']}:linear=false"
+        f"offset={m1['offset']}:linear=false:print_format=json"
     )
-    run_cmd([
-        "ffmpeg", "-y", "-i", str(pre_norm),
+    p2 = run_cmd([
+        "ffmpeg", "-y", "-hide_banner", "-i", str(pre_norm),
         "-af", loudnorm_p2,
         "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(out_wav),
     ])
-    m2 = measure_loudness(out_wav, target_lufs=target_lufs, tp=tp, lra=lra)
+    m2_re = re.search(r"\{\s*\"input_i\"[\s\S]*?\}", p2.stderr or "")
+    if m2_re:
+        s2 = json.loads(m2_re.group(0))
+        m2 = {
+            "lufs": float(s2.get("output_i", target_lufs)),
+            "tp": float(s2.get("output_tp", tp)),
+            "lra": float(s2.get("output_lra", 0.0)),
+            "thresh": float(s2.get("output_thresh", 0.0)),
+            "offset": float(s2.get("target_offset", 0.0)),
+        }
+    else:
+        m2 = measure_loudness_fast(out_wav)
     if m2["lufs"] < target_lufs - 0.8:
+        sub_t["post_adj_ran"] = True
         gain_db = min(3.0, target_lufs - m2["lufs"])
         lim_lin = 10.0 ** (tp / 20.0)
         adj_wav = work_dir / "_post_adj.wav"
@@ -683,7 +740,8 @@ def fused_align_and_broadcast(
             "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(adj_wav),
         ])
         adj_wav.replace(out_wav)
-        m2 = measure_loudness(out_wav, target_lufs=target_lufs, tp=tp, lra=lra)
+        m2 = measure_loudness_fast(out_wav)
+    sub_t["pass2_sec"] = round(time.time() - _tp2, 2)
     return sil_wav, out_wav, dn_info, {
         "deesser_used": True,
         "linear_mode": False,
@@ -693,6 +751,7 @@ def fused_align_and_broadcast(
         "output_lufs": round(m2["lufs"], 2),
         "output_tp": round(m2["tp"], 2),
         "output_lra": round(m2["lra"], 2),
+        "sub_timings": sub_t,
     }
 
 
