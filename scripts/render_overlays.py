@@ -384,6 +384,108 @@ def _render_plate_frame_html(
         mid_html = ""
         meta_block = f'<div style="font-size:14px;font-weight:500;color:#CBD5E1;margin-top:6px;line-height:1.4;">{_esc(lesson_meta)}</div>'
 
+    dp = cfg.get("design_pack") or {}
+    if dp.get("checklist_mode") == "horizontal_strikethrough":
+        logo_path = cfg.get("logo_path") or ""
+        logo_size = int(dp.get("logo_size") or 62)
+        logo_html = ""
+        if logo_path and pathlib.Path(logo_path).exists():
+            logo_html = (
+                f'<img src="{pathlib.Path(logo_path).as_uri()}" '
+                f'style="height:{logo_size}px;width:auto;max-width:{int(logo_size * 2.8)}px;object-fit:contain;flex-shrink:0;"/>'
+            )
+        t_name = _esc(cfg.get("teacher_name", ""))
+        t_sub = _esc(f"{cfg.get('grade', '')} • {cfg.get('subject', '')}".strip(" •"))
+        cam_badge = "" if tablet_only else f"""
+        <div style="position:absolute;left:{cam_box['x'] + 16}px;top:{cam_box['y'] + cam_box['h'] - 92}px;
+             width:{cam_box['w'] - 32}px;height:78px;border-radius:14px;padding:8px 14px;
+             background:rgba(12,24,22,0.84);border:1px solid rgba(214,194,159,0.48);
+             display:flex;align-items:center;justify-content:space-between;gap:10px;direction:rtl;">
+          <div style="min-width:0;overflow:hidden;">
+            <div style="font-family:'Thmanyah Serif Display','Thmanyah',sans-serif;font-size:20px;font-weight:900;color:#FFFFFF;line-height:1.15;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{t_name}</div>
+            <div style="font-size:13px;font-weight:600;color:{champagne};margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{t_sub}</div>
+          </div>
+          {logo_html}
+        </div>"""
+
+        if chapters:
+            max_show = 5
+            start_i = max(0, min(active_chapter_idx - 2, len(chapters) - max_show))
+            visible = list(enumerate(chapters))[start_i : start_i + max_show]
+            pills = []
+            for idx, ch in visible:
+                if idx < active_chapter_idx:
+                    bg, bd, fg, fw = "rgba(112,216,197,0.07)", "rgba(112,216,197,0.20)", "#8CA39E", "600"
+                    bbg, bfg, btxt = "rgba(112,216,197,0.22)", accent, "✓"
+                    deco = f"text-decoration:line-through;text-decoration-color:{accent};text-decoration-thickness:2px;"
+                elif idx == active_chapter_idx:
+                    bg, bd, fg, fw = "rgba(112,216,197,0.18)", f"1.5px solid {accent}", "#FFFFFF", "800"
+                    bbg, bfg, btxt = accent, "#062320", str(idx + 1)
+                    deco = ""
+                else:
+                    bg, bd, fg, fw = "rgba(255,255,255,0.03)", "1px solid rgba(255,255,255,0.10)", "#7E8D89", "500"
+                    bbg, bfg, btxt = "rgba(255,255,255,0.08)", "#7E8D89", str(idx + 1)
+                bd_css = bd if bd.startswith("1") else f"1px solid {bd}"
+                pills.append(
+                    f'<div style="display:flex;align-items:center;gap:7px;padding:7px 11px;border-radius:10px;'
+                    f'background:{bg};border:{bd_css};font-size:15px;font-weight:{fw};color:{fg};'
+                    f'flex:1;min-width:0;justify-content:center;">'
+                    f'<span style="width:21px;height:21px;border-radius:6px;display:inline-flex;align-items:center;'
+                    f'justify-content:center;font-size:12px;font-weight:900;background:{bbg};color:{bfg};flex-shrink:0;">{btxt}</span>'
+                    f'<span dir="auto" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;{deco}">{_esc(ch.get("title", ""))}</span>'
+                    f'</div>'
+                )
+            counter_html = f'<div dir="ltr" style="font-size:13px;font-weight:800;color:{accent};background:rgba(112,216,197,0.12);border:1px solid rgba(112,216,197,0.35);padding:2px 10px;border-radius:999px;">{active_chapter_idx + 1} / {len(chapters)}</div>'
+            body_html = f'<div style="display:flex;align-items:center;justify-content:space-between;gap:9px;">{"".join(pills)}</div>'
+        else:
+            counter_html = f'<div style="font-size:13px;font-weight:700;color:{accent};">{grade}</div>'
+            body_html = (
+                f'<div style="display:flex;align-items:center;justify-content:center;gap:14px;'
+                f'background:rgba(112,216,197,0.09);border:1px solid rgba(112,216,197,0.28);border-radius:10px;padding:8px 16px;">'
+                f'<span dir="auto" style="font-size:18px;font-weight:800;color:#FFFFFF;">{_esc(lesson_title)}</span>'
+                f'<span style="color:rgba(214,194,159,0.45);">•</span>'
+                f'<span dir="auto" style="font-size:15px;font-weight:600;color:{champagne};">{_esc(lesson_meta or pinned_law)}</span>'
+                f'</div>'
+            )
+
+        return f"""<!doctype html><html dir="rtl" lang="ar"><head><meta charset="utf-8"><style>{base_css}
+        html,body {{ width:{CANVAS_W}px; height:{CANVAS_H}px; background:transparent; overflow:hidden; }}
+        .stage {{ position:relative; width:{CANVAS_W}px; height:{CANVAS_H}px; background:transparent; }}
+        .chk-slot {{
+          position:absolute; left:{text_slot['x']}px; top:{text_slot['y']}px;
+          width:{text_slot['w']}px; height:{text_slot['h']}px;
+          padding:10px 22px 18px 22px; display:flex; flex-direction:column; justify-content:space-between;
+          direction:rtl; overflow:hidden;
+        }}
+        </style></head><body><div class="stage">
+          <svg width="{CANVAS_W}" height="{CANVAS_H}" viewBox="0 0 {CANVAS_W} {CANVAS_H}" xmlns="http://www.w3.org/2000/svg"
+               style="position:absolute;left:0;top:0;">
+            <defs>
+              <mask id="cutout">
+                <rect x="0" y="0" width="{CANVAS_W}" height="{CANVAS_H}" fill="#FFFFFF"/>
+                {cam_hole}
+                {tab_hole}
+                {prog_hole}
+              </mask>
+            </defs>
+            <image href="{plate_path.as_uri()}" x="0" y="0" width="{CANVAS_W}" height="{CANVAS_H}"
+                   preserveAspectRatio="none" mask="url(#cutout)"/>
+            {warm_glaze}
+          </svg>
+          {cam_badge}
+          <div class="chk-slot">
+            <div style="display:flex;align-items:center;justify-content:space-between;line-height:1;">
+              <div style="display:flex;align-items:center;gap:9px;">
+                <span style="font-family:'Thmanyah Serif Display','Thmanyah',sans-serif;font-size:15px;font-weight:900;color:{champagne};">خريطة الحصة</span>
+                <span style="color:rgba(214,194,159,0.45);font-size:13px;">•</span>
+                <span dir="auto" style="font-size:14px;font-weight:700;color:#E2E8F0;">{_esc(pinned_law or lesson_title)}</span>
+              </div>
+              {counter_html}
+            </div>
+            {body_html}
+          </div>
+        </div></body></html>"""
+
     return f"""<!doctype html><html dir="rtl" lang="ar"><head><meta charset="utf-8"><style>{base_css}
     html,body {{ width:{CANVAS_W}px; height:{CANVAS_H}px; background:transparent; overflow:hidden; }}
     .stage {{ position:relative; width:{CANVAS_W}px; height:{CANVAS_H}px; background:transparent; }}
