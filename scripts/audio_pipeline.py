@@ -34,8 +34,8 @@ MIN_SYNC_CONFIDENCE = 8.0
 MIN_SYNC_PEAK_RATIO = 1.5
 
 
-def run_cmd(cmd: List[str], check: bool = True) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, check=check, capture_output=True, text=True, encoding="utf-8", errors="replace")
+def run_cmd(cmd: List[str], check: bool = True, timeout: Optional[float] = None) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, check=check, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
 
 
 def probe_media(path: str | pathlib.Path) -> Dict[str, Any]:
