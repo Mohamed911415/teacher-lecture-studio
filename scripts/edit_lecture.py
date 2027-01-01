@@ -867,8 +867,8 @@ def _render_segment_cpu_fallback(
         drift_pts = f"setpts=(PTS-STARTPTS)*{drift_ratio:.7f}," if abs(drift_ratio - 1.0) > 1e-6 else "setpts=PTS-STARTPTS,"
         if spd > 1.01:
             cam_tail = (
-                f"trim=start=0:end={1.0/fps:.4f},setpts=PTS-STARTPTS,"
-                f"tpad=stop_duration={seg_out_dur:.4f}:stop_mode=clone,trim=duration={seg_out_dur:.4f},"
+                f"setpts=(PTS-STARTPTS)/{spd:.4f},"
+                f"trim=start=0:end={seg_out_dur:.4f},setpts=PTS-STARTPTS,"
                 f"eq=brightness=-0.06:saturation=0.75,format=yuv420p[cam]"
             )
         else:
