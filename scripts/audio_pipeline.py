@@ -129,7 +129,7 @@ def measure_loudness_fast(path: str | pathlib.Path) -> Dict[str, Any]:
             "thresh": 0.0,
             "offset": 0.0,
         }
-    return measure_loudness(path, target_lufs=-14.0, tp=-3.0, lra=7.0)
+    return measure_loudness(path, target_lufs=-14.0, tp=-3.0, lra=9.0)
 
 
 def compute_sync_and_drift_fast(
@@ -556,7 +556,7 @@ def measure_loudness(
     media_path: pathlib.Path,
     target_lufs: float = -14.0,
     tp: float = -1.2,
-    lra: float = 7.0,
+    lra: float = 9.0,
 ) -> Dict[str, float]:
     """Measure integrated LUFS, True Peak (dBTP), and LRA on any WAV or final AAC MP4."""
     p = run_cmd([
@@ -590,7 +590,7 @@ def fused_align_and_broadcast(
     reverb_rescue: bool = False,
     target_lufs: float = -14.0,
     tp: float = -3.0,
-    lra: float = 7.0,
+    lra: float = 9.0,
     df_workers: Optional[int] = None,
 ) -> Tuple[pathlib.Path, pathlib.Path, Dict[str, Any], Dict[str, Any]]:
     """V4 Smart SNR-Gated 1-Pass Broadcast Engine:
@@ -614,10 +614,7 @@ def fused_align_and_broadcast(
     eq_tail = (
         "aformat=sample_fmts=s16:channel_layouts=mono,"
         "highpass=f=80,"
-        "equalizer=f=300:t=q:w=1.2:g=-2.0,"
-        "equalizer=f=3200:t=q:w=1.0:g=2.0,"
-        "deesser=i=0.35:m=0.5:f=0.5:s=o,"
-        "acompressor=threshold=-20dB:ratio=3.5:attack=15:release=220:makeup=0dB"
+        "acompressor=threshold=-24dB:ratio=1.8:attack=25:release=300:makeup=3dB"
     )
     pre_norm = work_dir / "_pre_norm.wav"
     sub_t: Dict[str, Any] = {"pass1_sec": 0.0, "pass2_sec": 0.0, "post_adj_ran": False}
@@ -693,7 +690,7 @@ def fused_align_and_broadcast(
     if use_linear:
         # Fold exact linear scalar gain directly inside splice_pcm_edl (ZERO extra WAV pass!)
         return sil_wav, pre_norm, dn_info, {
-            "deesser_used": True,
+            "deesser_used": False,
             "linear_mode": True,
             "linear_gain_db": round(needed_gain, 3),
             "input_lufs": round(m1["lufs"], 2),
@@ -743,7 +740,7 @@ def fused_align_and_broadcast(
         m2 = measure_loudness_fast(out_wav)
     sub_t["pass2_sec"] = round(time.time() - _tp2, 2)
     return sil_wav, out_wav, dn_info, {
-        "deesser_used": True,
+        "deesser_used": False,
         "linear_mode": False,
         "linear_gain_db": 0.0,
         "input_lufs": round(m1["lufs"], 2),
@@ -760,20 +757,16 @@ def apply_broadcast_chain(
     out_wav: pathlib.Path,
     target_lufs: float = -14.0,
     tp: float = -3.0,
-    lra: float = 7.0,
+    lra: float = 9.0,
 ) -> Dict[str, Any]:
-    """Broadcast Chain:
-      HPF 80Hz -> Mud Cut (300Hz -2dB) -> Clarity Boost (3.2kHz +2dB) -> De-Esser -> Comp 4:1
-      -> 4x Oversampled True-Peak Safety Limiter -> 2-Pass EBU R128 loudnorm (TP=-2.6 dBTP leaves
-         generous inter-sample headroom so final AAC MP4 always lands <= -1.2 dBTP!).
+    """Natural Broadcast Chain (warm, zero harsh EQ tilt, no de-esser, no pre-loudnorm brickwall):
+      s16 mono -> HPF 80Hz -> gentle leveling Comp 1.8:1 (makeup=3dB) -> 2-Pass EBU R128 loudnorm
+      (TP=-3.0 dBTP leaves generous inter-sample headroom for 192k fast AAC!).
     """
     eq_comp = (
+        "aformat=sample_fmts=s16:channel_layouts=mono,"
         "highpass=f=80,"
-        "equalizer=f=300:t=q:w=1.2:g=-2.0,"
-        "equalizer=f=3200:t=q:w=1.0:g=2.0,"
-        "deesser=i=0.35:m=0.5:f=0.5:s=o,"
-        "acompressor=threshold=-20dB:ratio=3.5:attack=15:release=220:makeup=4dB,"
-        "aresample=192000,alimiter=limit=0.72:attack=3:release=40:level=disabled,aresample=48000"
+        "acompressor=threshold=-24dB:ratio=1.8:attack=25:release=300:makeup=3dB"
     )
     pre_wav = out_wav.parent / "_pre_norm.wav"
     run_cmd(["ffmpeg", "-y", "-i", str(in_wav), "-af", eq_comp, "-ar", "48000", "-ac", "1", "-c:a", "pcm_s16le", str(pre_wav)])
@@ -806,7 +799,7 @@ def apply_broadcast_chain(
         adj_wav.replace(out_wav)
         m2 = measure_loudness(out_wav, target_lufs=target_lufs, tp=tp, lra=lra)
     return {
-        "deesser_used": True,
+        "deesser_used": False,
         "linear_mode": use_linear,
         "input_lufs": round(m1["lufs"], 2),
         "input_tp": round(m1["tp"], 2),
