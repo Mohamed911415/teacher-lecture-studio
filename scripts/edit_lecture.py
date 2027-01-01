@@ -691,11 +691,11 @@ def _render_segment_cuda_v4(
     if not tab_dec or ((not tablet_only) and (not cam_dec)):
         return False, "missing_cuvid_decoder", False
     spd = float(seg.get("speed", 1.0))
-    if spd > 1.01:
-        return False, "speedup_segment", False
     tab_s = float(seg["start"])
     tab_e = float(seg["end"])
     seg_dur = max(0.04, tab_e - tab_s)
+    seg_out_dur = seg_dur / max(0.1, spd)
+    tab_pts = f"(PTS-STARTPTS)/{spd:.4f}" if spd > 1.01 else "PTS-STARTPTS"
     cam_raw_start = (tab_s - offset_sec) / drift_ratio
     if (not tablet_only) and cam_raw_start < -0.005:
         return False, "cam_pre_start_pad_needed", False
@@ -739,14 +739,14 @@ def _render_segment_cuda_v4(
     if use_idea_a:
         warm_tint = ",drawbox=x=0:y=0:w=iw:h=ih:color=0xEBDCAF@0.07:t=fill" if pdf_warm else ""
         fc: List[str] = [
-            f"[0:v]setpts=PTS-STARTPTS,scale_cuda={tab_fw}:{tab_fh}:format=nv12,"
-            f"hwdownload,format=nv12,format=yuv420p,fps={fps}{warm_tint}[tab]",
+            f"[0:v]scale_cuda={tab_fw}:{tab_fh}:format=nv12,"
+            f"hwdownload,format=nv12,format=yuv420p,setpts={tab_pts},fps={fps}{warm_tint}[tab]",
         ]
     else:
         fc = [
-            f"[0:v]setpts=PTS-STARTPTS,scale_cuda={tab_fw}:{tab_fh}:format=nv12,"
+            f"[0:v]scale_cuda={tab_fw}:{tab_fh}:format=nv12,"
             f"hwdownload,format=nv12,format=yuv420p,"
-            f"fps={fps},pad={CANVAS_W}:{CANVAS_H}:{tab_px}:{tab_py}:color={tab_bg_hex}[s0]",
+            f"setpts={tab_pts},fps={fps},pad={CANVAS_W}:{CANVAS_H}:{tab_px}:{tab_py}:color={tab_bg_hex}[s0]",
         ]
     if not tablet_only and cam_vinfo is not None:
         cam_crop_str, cam_sw, cam_sh, _, _ = _raw_nvdec_crop_and_size(
@@ -763,11 +763,13 @@ def _render_segment_cuda_v4(
         cpu_rot = {90: ",transpose=1", 180: ",hflip,vflip", 270: ",transpose=2"}.get(rot_int, "")
         cam_is_full = (cam_vinfo.get("color_range") == "pc") or (cam_vinfo.get("pix_fmt") == "yuvj420p")
         range_fix = ",scale=in_range=full:out_range=tv" if cam_is_full else ""
-        drift_pts = f"setpts=(PTS-STARTPTS)*{drift_ratio:.7f}" if abs(drift_ratio - 1.0) > 1e-6 else "setpts=PTS-STARTPTS"
+        cam_pts_ratio = drift_ratio / max(0.1, spd) if spd > 1.01 else drift_ratio
+        drift_pts = f"setpts=(PTS-STARTPTS)*{cam_pts_ratio:.7f}" if abs(cam_pts_ratio - 1.0) > 1e-6 else "setpts=PTS-STARTPTS"
+        cam_spd_eq = ",eq=brightness=-0.06:saturation=0.75" if spd > 1.01 else ""
         fc.append(
             f"[{next_idx}:v]{drift_pts},scale_cuda={cam_sw}:{cam_sh}:format=nv12,"
             f"hwdownload,format=nv12,format=yuv420p{range_fix},"
-            f"fps={fps}{cpu_rot}[cam]"
+            f"fps={fps}{cpu_rot}{cam_spd_eq}[cam]"
         )
         next_idx += 1
 
@@ -804,8 +806,11 @@ def _render_segment_cuda_v4(
 
     script_file = work_dir / f"fc_cuda_{seg_idx:03d}.txt"
     script_file.write_text(";\n".join(fc), encoding="utf-8")
-    cmd.extend(["-/filter_complex", str(script_file), "-map", "[vout]", "-t", f"{seg_dur:.3f}", *codec_args, "-an", str(out_mp4)])
-    res = run_cmd(cmd, check=False)
+    cmd.extend(["-/filter_complex", str(script_file), "-map", "[vout]", "-t", f"{seg_out_dur:.3f}", *codec_args, "-an", str(out_mp4)])
+    try:
+        res = run_cmd(cmd, check=False, timeout=max(120.0, seg_out_dur * 6.0))
+    except subprocess.TimeoutExpired:
+        return False, "cuda_timeout", use_idea_a
     ok = (res.returncode == 0) and out_mp4.exists() and out_mp4.stat().st_size > 1024
     return ok, (None if ok else _first_err_line(res.stderr, res.returncode)), use_idea_a
 
@@ -891,7 +896,7 @@ def _render_segment_cpu_fallback(
     sf_path = work_dir / f"fc_cpu_{seg_idx:03d}.txt"
     sf_path.write_text(";\n".join(fc), encoding="utf-8")
     cmd.extend(["-/filter_complex", str(sf_path), "-map", "[vout]", "-t", f"{seg_out_dur:.3f}", *codec_args, "-an", str(out_mp4)])
-    run_cmd(cmd, check=True)
+    run_cmd(cmd, check=True, timeout=max(180.0, seg_out_dur * 8.0))
     return seg_out_dur
 
 
@@ -1339,6 +1344,7 @@ def main() -> None:
                         cuda_ok_count += 1
                         if used_a:
                             idea_a_used = True
+                    print(f"      [6/7] seg {idx + 1}/{len(seg_jobs)} ok (cuda)", flush=True)
                     return seg_mp4
                 with fb_lock:
                     cuda_fallbacks += 1
