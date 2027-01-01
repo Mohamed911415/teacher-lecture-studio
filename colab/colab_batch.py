@@ -903,12 +903,12 @@ def main() -> None:
                         "url": mp4_url,
                     })
                     print(f"  [VERIFIED] {pair_id} | {elapsed}s | cuda_fb={qa_info.get('cuda_fallbacks')} | ideaA={qa_info.get('idea_a_opaque_plate')} | face={(qa_info.get('cam_framing') or {}).get('mode')} | {len(uploaded)} files -> {mp4_url}", flush=True)
-                    if args.only_part:
-                        print(f"  [ONLY-PART] Finished target '{args.only_part}' — stopping loop early (0 extra downloads!).", flush=True)
-                        break
                 else:
                     summary_results.append({"id": pair_id, "group": grp_names, "status": "error", "exit_code": rc, "render_sec": elapsed})
                     print(f"  [ERROR] {pair_id} failed with rc={rc} after {elapsed}s (local output preserved for inspection!)", flush=True)
+                if args.only_part:
+                    print(f"  [ONLY-PART] Target '{args.only_part}' finished (rc={rc}) — stopping loop early (0 extra downloads!).", flush=True)
+                    break
             finally:
                 shutil.rmtree(cur_cam_dir, ignore_errors=True)
                 shutil.rmtree(tmp_render_dir, ignore_errors=True)
