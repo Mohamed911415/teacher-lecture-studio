@@ -86,8 +86,40 @@ def _exec_with_retry(fn, label: str = "Drive API", max_retries: int = 6):
 
 
 def _build_drive_service():
-    import google.auth
+    """Build Drive API v3 client using:
+      1. GDRIVE_OAUTH_JSON (env var or Colab Secret) — personal OAuth refresh_token (zero Allow popup!).
+         Explicitly blocks Service Accounts (0 GB personal Drive quota -> HTTP 403 storageQuotaExceeded).
+      2. google.auth.default() fallback (interactive Colab auth.authenticate_user()).
+    """
     from googleapiclient.discovery import build
+
+    oauth_raw = os.environ.get("GDRIVE_OAUTH_JSON", "").strip()
+    if not oauth_raw:
+        try:
+            from google.colab import userdata  # type: ignore
+
+            oauth_raw = (userdata.get("GDRIVE_OAUTH_JSON") or "").strip()
+        except Exception:
+            oauth_raw = ""
+
+    if oauth_raw:
+        info = json.loads(oauth_raw)
+        if info.get("type") == "service_account":
+            raise RuntimeError(
+                "GDRIVE_OAUTH_JSON is a Service Account, which has 0 GB quota on personal Gmail My Drive "
+                "(HTTP 403 storageQuotaExceeded). Provide a personal Desktop OAuth authorized_user JSON "
+                "(refresh_token + client_id + client_secret) from an 'In Production' OAuth app (see G-06)."
+            )
+        from google.auth.transport.requests import Request
+        from google.oauth2.credentials import Credentials
+
+        creds = Credentials.from_authorized_user_info(info, scopes=["https://www.googleapis.com/auth/drive"])
+        if not creds.valid and creds.refresh_token:
+            creds.refresh(Request())
+        print("    [AUTH] Using GDRIVE_OAUTH_JSON personal refresh_token (zero-click!).", flush=True)
+        return build("drive", "v3", credentials=creds, cache_discovery=False)
+
+    import google.auth
 
     creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/drive"])
     return build("drive", "v3", credentials=creds, cache_discovery=False)
