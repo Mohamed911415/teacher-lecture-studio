@@ -5,7 +5,7 @@
 
 ---
 
-## 1. Video, CUDA & FFmpeg Traps (`V-01` .. `V-10`)
+## 1. Video, CUDA & FFmpeg Traps (`V-01` .. `V-11`)
 
 | ID | Symptom | Exact Root Cause | Verified Fix | Never-Repeat Guardrail |
 |---|---|---|---|---|
@@ -19,6 +19,7 @@
 | **V-08** | `14/23` `frame_mismatch` (`-12` dropped frames on 5 batches & severe truncation `5947_vs_8434`, `3728_vs_6691`, `2470_vs_4230`, `trim_sec=1518s`, `|v-a|=0.16s`) | Three compounding bugs: (1) `between(t, start-0.015, end-0.025)` dropped 1 frame/seg when PTS drifted `+0.02s`; (2) `-copyts -ss -t` with `h264_cuvid` mis-tracked `-t` vs unshifted keyframe PTS; (3) loose `<= 2` frame tolerance masked drift across 23 batches | Probe exact IDR keyframes via `ffprobe`, use `-noaccurate_seek -ss {idr_pts+0.005}` + frame-index `between(n, f0-idr_f, f1-idr_f-1)` + `-frames:v {exp_frames}` (`batch_size <= 20`, NO `-copyts`/`-t`, **strict `actual_f == exp_frames` 0-error check**) + single-pass `--overlay-patches-json` support | Never mix `-copyts -t` or `between(t)` epsilons with `h264_cuvid`; always snap to IDR and assert `0`-frame error per batch. |
 | **V-09** | Final batch `15` hit `-3` frames (`3567` vs `3570`) on `ORIG.mp4` while batch `0` passed `11263/11263f` | Container `format.duration` (`6383.479s` = `159,587f @ 25fps`) exceeded actual `v:0` `nb_frames` (`159,581f`, `avg_fps=24.99915`) | Probe `v:0` `nb_frames` (fallback `_count_mp4_frames`) and clamp `total_dur <= (nb_frames - 2) / fps` before building the Keep-EDL | Never trust `format.duration` alone for final batch frame counts; always clamp EDL end to `v:0 nb_frames - 2`. |
 | **V-10** | Batch `14` dropped frames (`2149` vs `2152`, `dup=0 drop=107`) right at Part 5 outro card (`6379.44s`) | Mid-stream colorspace metadata switch (`csp: bt709 -> bt470bg`) triggered FFmpeg filtergraph reinitialization, dropping frames during `select` | Add `"-reinit_filter", "0"` before `-i` on all 4 trim commands (`cuda_cmd`, `cpu_cmd`, `per_seg nvenc`, `per_seg libx264`) -> exact `2152/2152` `0`-frame-error at `20.6×` GPU speed | Always pass `-reinit_filter 0` on concatenated multi-part lecture trims so mid-stream CSP flips never reinit the filtergraph or drop frames. |
+| **V-11** | `6` pure-black/fade seam frames (`#000000`, `4988.57–4989.24s`) survived `Part 4→5` inside `FINAL.mp4` (`1 fps` QA missed them between integer seconds) | `smart_editorial_cut.py` did not scan for interior dark/black transition spans | Add fail-open `_detect_black_seam_spans()` (`blackdetect=d=0.08:pic_th=0.92:pix_th=0.10` with `-reinit_filter 0` + `intro_guard_sec`/`outro_guard_sec` protection + `±0.08s` padding) and subtract detected seam spans from Keep-EDL automatically | Never rely solely on `1 fps` spot checks for part boundaries; always auto-scan & exclude interior black/fade seams in `smart_editorial_cut.py`. |
 
 ---
 
@@ -34,7 +35,7 @@
 
 ---
 
-## 3. Silence Cutting & Editorial Understanding (`S-01` .. `S-06`)
+## 3. Silence Cutting & Editorial Understanding (`S-01` .. `S-07`)
 
 | ID | Symptom | Exact Root Cause | Verified Fix | Never-Repeat Guardrail |
 |---|---|---|---|---|
@@ -44,6 +45,7 @@
 | **S-04** | Spoken teacher directives ignored (`"هنقص اللي أنا بقلبه ده"`, `"هنعيد تاني"`, `"سنعيد 34 تاني"`) | Pipeline never used LLM semantic understanding to remove editor directives/retakes | Parallel 5-min chunked Gemini semantic editorial cut (`60s` overlap, `250` words per `>=6s` seg, `15%` cap, word-boundary snap) → caught `36` real cuts (`9.8 min`) | Always run semantic editorial cut detection when `GEMINI_API_KEY` is present and verify directive excerpts in `smart_cut_report.md`. |
 | **S-05** | False positives (`#16` Q12 `focus`, `#17` Q24 `quit` synonym), leaked crew tea banter (`01:03:02`), and clipped words (`"...34 تاني"`, `"...ده، تمام!"`) | Passed 30s Whisper blobs with guessed float timestamps, lacked negative examples for Arabic vocab synonyms / MCQ sentences & positive examples for crew banter, and rotated models per chunk | Pre-split `words[]` into micro-utterances at `>=0.40s` gaps; ask Gemini for `cut_ids` (never guessed floats); snap edges to surrounding `>=0.25s` silence gaps; add negative examples (`لو شلناه وحطينا بدالها`, `screen time`) + positive crew-banter cues (`شاي/قهوة/شباب المنصة`); pin primary model + support `--cuts-json` override & `--dry-run` review | Never ask an LLM to guess cut floats inside 30s blobs; always cut by micro-utterance IDs, snap to silence gaps, and keep negative/positive prompt guards + review. |
 | **S-06** | Cut directives/tea banter leaked into `_CLEAN.srt` subtitles | `_write_remapped_srt` kept entire 30s Whisper segment strings instead of filtering kept words | Rebuild `.srt` strictly from kept `words[]` midpoints inside `[a+0.03, b-0.03]` intervals, remapped to output timeline, breaking cues on `>0.60s` gap / `>=10` words / `>=3.5s` | Never remap full 30s Whisper segments onto a cut video timeline; always rebuild `.srt` from kept `words[]`. |
+| **S-07** | Loud double cough (`Unit 6 critically`, `1.5s`) and mic/desk bang (`Unit 5 Q20`, `1.2s`) survived Silero VAD | `_filter_vad_with_words` only dropped 0-word blips `<0.25s`, letting loud non-speech spikes up to `1.8s` slip through | Extend `_filter_vad_with_words` to drop isolated 0-word VAD islands `<=1.8s` (`max_zero_word_spike_sec=1.8`, `±0.08s` word guard; safe no-op if `words[]` is empty) | Always cross-check VAD islands `<=1.8s` against Whisper `words[]` so loud coughs/mic bangs never slip through as speech. |
 
 ---
 
