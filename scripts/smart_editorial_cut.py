@@ -814,14 +814,19 @@ def detect_semantic_cuts_gemini(
 def _filter_vad_with_words(
     speech_iv: List[List[float]],
     words: List[Dict[str, Any]],
+    max_zero_word_spike_sec: float = 1.8,
 ) -> Tuple[List[Tuple[float, float]], int]:
-    """Drop tiny VAD micro-blips (<0.25s) that contain ZERO Whisper words (pen taps, breaths, clicks)."""
+    """Drop VAD micro-blips (<0.25s) AND isolated non-speech spikes (<=max_zero_word_spike_sec,
+    default 1.8s — loud coughs, throat clears, desk/mic bangs) that contain ZERO Whisper words.
+    Safe guard: if words[] is empty, never drop any VAD interval."""
     kept: List[Tuple[float, float]] = []
     dropped = 0
     for iv in speech_iv:
         a, b = float(iv[0]), float(iv[1])
-        if (b - a) < 0.25:
-            has_w = any((float(w["end"]) >= a - 0.05 and float(w["start"]) <= b + 0.05) for w in words)
+        dur = b - a
+        if words and dur <= max_zero_word_spike_sec:
+            pad = 0.05 if dur < 0.25 else 0.08
+            has_w = any((float(w["end"]) >= a - pad and float(w["start"]) <= b + pad) for w in words)
             if not has_w:
                 dropped += 1
                 continue
@@ -831,6 +836,68 @@ def _filter_vad_with_words(
         if wb > wa + 0.02:
             kept.append((wa, wb))
     return _merge_intervals(kept, gap_tol=0.02), dropped
+
+
+def _parse_blackdetect_spans(
+    stderr_text: str,
+    total_dur: float,
+    intro_guard_sec: float = 60.0,
+    outro_guard_sec: float = 15.0,
+    pad_sec: float = 0.08,
+) -> List[Tuple[float, float]]:
+    """Parse FFmpeg blackdetect output into padded interior dark/fade seam spans (V-11).
+    Excludes intentional intro/outro fades inside [0, intro_guard_sec] and [total_dur - outro_guard_sec, total_dur]."""
+    raw_spans: List[Tuple[float, float]] = []
+    for m in re.finditer(r"black_start:\s*([0-9.]+)\s+black_end:\s*([0-9.]+)", stderr_text or ""):
+        bs, be = float(m.group(1)), float(m.group(2))
+        if be <= bs:
+            continue
+        if bs < intro_guard_sec or be > max(intro_guard_sec, total_dur - outro_guard_sec):
+            continue
+        ps = max(intro_guard_sec, bs - pad_sec)
+        pe = min(max(intro_guard_sec, total_dur - outro_guard_sec), be + pad_sec)
+        if pe > ps + 0.04:
+            raw_spans.append((round(ps, 3), round(pe, 3)))
+    return _merge_intervals(raw_spans, gap_tol=0.15)
+
+
+def _detect_black_seam_spans(
+    input_mp4: pathlib.Path,
+    total_dur: float,
+    intro_guard_sec: float = 60.0,
+    outro_guard_sec: float = 15.0,
+    min_black_sec: float = 0.08,
+    pix_th: float = 0.10,
+    pic_th: float = 0.92,
+) -> List[Tuple[float, float]]:
+    """Fail-open FFmpeg blackdetect scanner for interior dark/fade seam frames (>=2 frames @ 25fps)."""
+    if total_dur <= (intro_guard_sec + outro_guard_sec + 5.0):
+        return []
+    vf = f"scale=160:90,blackdetect=d={min_black_sec:.2f}:pic_th={pic_th:.2f}:pix_th={pix_th:.2f}"
+    cmds = [
+        [
+            "ffmpeg", "-hide_banner", "-reinit_filter", "0", "-hwaccel", "cuda",
+            "-i", str(input_mp4), "-an", "-vf", vf, "-f", "null", "-",
+        ],
+        [
+            "ffmpeg", "-hide_banner", "-reinit_filter", "0",
+            "-i", str(input_mp4), "-an", "-vf", vf, "-f", "null", "-",
+        ],
+    ]
+    for idx, cmd in enumerate(cmds):
+        try:
+            r = run_cmd(cmd, check=False, timeout=300.0)
+            if r.returncode == 0:
+                return _parse_blackdetect_spans(
+                    r.stderr, total_dur,
+                    intro_guard_sec=intro_guard_sec, outro_guard_sec=outro_guard_sec,
+                )
+            if idx == 1:
+                print(f"      [WARN] blackdetect skipped (rc={r.returncode}): {_first_err_line(r.stderr, r.returncode)}", flush=True)
+        except Exception as exc:
+            if idx == 1:
+                print(f"      [WARN] blackdetect skipped ({type(exc).__name__}): {str(exc)[:140]}", flush=True)
+    return []
 
 
 def _secondary_silencedetect_cuts(
@@ -878,13 +945,16 @@ def build_strict_keep_edl(
     min_silence_sec: float = 0.70,
     keep_pad_sec: float = 0.15,
     fps: int = 25,
+    black_seam_cuts: Optional[List[Tuple[float, float]]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Build exact frame-aligned Keep-EDL (zero double-padding!)."""
+    """Build exact frame-aligned Keep-EDL (zero double-padding, V-11 black seams, S-07 0-word spikes!)."""
     filtered, dropped_blips = _filter_vad_with_words(speech_iv, words)
     if not filtered:
         tf = int(round(total_dur * fps))
         return [{"f_start": 0, "f_end": tf, "start": 0.0, "end": round(tf / float(fps), 4), "mode": "normal", "speed": 1.0}], {
             "vad_dropped_blips": dropped_blips,
+            "black_seam_cuts": 0,
+            "black_seam_cut_sec": 0.0,
             "secondary_cuts": 0,
             "keep_segments": 1,
             "before_sec": round(total_dur, 2),
@@ -898,8 +968,9 @@ def build_strict_keep_edl(
     effective_gap_tol = max(0.0, min_silence_sec - 2.0 * keep_pad_sec)
     merged = _merge_intervals(padded, gap_tol=effective_gap_tol)
 
+    seam_cuts = list(black_seam_cuts or [])
     sem_tuples = [(float(c["start_sec"]), float(c["end_sec"])) for c in semantic_cuts]
-    after_sem = _subtract_intervals(merged, sem_tuples, min_len=0.12)
+    after_sem = _subtract_intervals(merged, sem_tuples + seam_cuts, min_len=0.12)
 
     sec_cuts = _secondary_silencedetect_cuts(wav48, after_sem, words, noise_db=-32.0, min_sil_sec=0.85, keep_edge_pad=keep_pad_sec)
     after_sec = _subtract_intervals(after_sem, sec_cuts, min_len=0.12)
@@ -928,6 +999,8 @@ def build_strict_keep_edl(
     out_dur = sum((s["f_end"] - s["f_start"]) for s in edl) / float(fps)
     return edl, {
         "vad_dropped_blips": dropped_blips,
+        "black_seam_cuts": len(seam_cuts),
+        "black_seam_cut_sec": round(sum(b - a for a, b in seam_cuts), 2),
         "effective_gap_tol_sec": round(effective_gap_tol, 3),
         "secondary_cuts": len(sec_cuts),
         "secondary_cut_sec": round(sum(b - a for a, b in sec_cuts), 2),
@@ -1416,7 +1489,7 @@ def _write_markdown_report(rep: Dict[str, Any], md_path: pathlib.Path) -> None:
         f"- **Input Duration:** `{rep['before_sec']:.1f}s` (`{rep['before_sec']/60:.2f} min`)",
         f"- **Output Duration:** `{rep['after_sec']:.1f}s` (`{rep['after_sec']/60:.2f} min`)",
         f"- **Total Cut:** **`{rep['saved_sec']:.1f}s` (`{rep['saved_sec']/60:.2f} min`, `{rep['saved_pct']:.1f}%`)**",
-        f"- **Keep Segments:** `{rep['edl_stats']['keep_segments']}` | **Dropped VAD Blips:** `{rep['edl_stats']['vad_dropped_blips']}` | **Secondary Silence Cuts:** `{rep['edl_stats']['secondary_cuts']}` | **gap_tol:** `{rep['edl_stats'].get('effective_gap_tol_sec')}s`",
+        f"- **Keep Segments:** `{rep['edl_stats']['keep_segments']}` | **Dropped 0-Word Blips/Spikes:** `{rep['edl_stats']['vad_dropped_blips']}` | **Black Seam Cuts:** `{rep['edl_stats'].get('black_seam_cuts', 0)}` | **Secondary Silence Cuts:** `{rep['edl_stats']['secondary_cuts']}` | **gap_tol:** `{rep['edl_stats'].get('effective_gap_tol_sec')}s`",
         f"- **Gemini Model:** `{rep['gemini_meta'].get('model_used') or 'disabled'}` | **Approved Cuts:** `{len(rep['semantic_cuts'])}` (`{rep['gemini_meta'].get('approved_cut_sec', 0)}s` = `{rep['gemini_meta'].get('approved_cut_pct', 0)}%`) | **Errors:** `{len(rep['gemini_meta'].get('errors', []))}`",
     ]
     if not dry:
@@ -1555,12 +1628,16 @@ def main() -> None:
     t_g = round(time.time() - t_g0, 2)
     print(f"[3/6] Gemini ({sem_meta.get('model_used') or 'off'}) in {t_g}s | approved={len(sem_cuts)} ({sem_meta.get('approved_cut_sec', 0)}s = {sem_meta.get('approved_cut_pct', 0)}%) | errors={len(sem_meta.get('errors', []))}", flush=True)
 
-    # 4. Build strict frame-aligned Keep-EDL
+    # 4. Detect interior black/fade seam frames (V-11) + build strict frame-aligned Keep-EDL
+    seam_cuts = _detect_black_seam_spans(in_mp4, total_dur, intro_guard_sec=args.intro_guard, outro_guard_sec=15.0)
+    if seam_cuts:
+        print(f"[4/6] Auto-detected {len(seam_cuts)} interior black/fade seam span(s) ({sum(b - a for a, b in seam_cuts):.2f}s) — excluding!", flush=True)
     edl, edl_stats = build_strict_keep_edl(
         speech_iv, words, sem_cuts, wav48, total_dur,
         min_silence_sec=args.min_silence, keep_pad_sec=args.keep_pad, fps=args.fps,
+        black_seam_cuts=seam_cuts,
     )
-    print(f"[4/6] Strict EDL: {edl_stats['keep_segments']} keep segs | gap_tol={edl_stats['effective_gap_tol_sec']}s | {total_dur:.1f}s -> {edl_stats['after_sec']:.1f}s (saved {edl_stats['saved_sec']:.1f}s = {edl_stats['saved_pct']:.1f}%)", flush=True)
+    print(f"[4/6] Strict EDL: {edl_stats['keep_segments']} keep segs | 0w_spikes={edl_stats['vad_dropped_blips']} | seams={edl_stats['black_seam_cuts']} | gap_tol={edl_stats['effective_gap_tol_sec']}s | {total_dur:.1f}s -> {edl_stats['after_sec']:.1f}s (saved {edl_stats['saved_sec']:.1f}s = {edl_stats['saved_pct']:.1f}%)", flush=True)
 
     if args.dry_run:
         rep = {
