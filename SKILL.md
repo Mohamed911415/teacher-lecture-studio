@@ -5,6 +5,9 @@ description: Automated end-to-end editing skill (V4.4 — GTX 1650 + Google Cola
 
 # Teacher Lecture Studio (V4.4 — GTX 1650 + Colab T4 Standard)
 
+> [!IMPORTANT]
+> **MANDATORY BEFORE CODING OR LAUNCHING COLAB:** Read [LESSONS_LEARNED_AND_GUARDRAILS.md](references/LESSONS_LEARNED_AND_GUARDRAILS.md) (all 33 real bugs, exact root causes, verified fixes, and non-negotiable guardrails). Whenever a new bug is hit and resolved, append it there in the same commit as the fix.
+
 Repeatable, ultra-fast, multi-teacher post-production pipeline for **full 30–90 minute tablet explanation lectures** (`1920×1080`, `16:9`).
 
 > **Thmanyah Font License Note:** Verify commercial license at `https://font.thmanyah.com/licenses` before platform-wide commercial deployment.
@@ -100,6 +103,7 @@ When monitoring a running Colab batch unattended, keep checking in a self-re-sch
 5. **Completion handoff:** Once `DONE.txt` or `DONE_WITH_ERRORS.txt` appears, download `_qa_report.json`, `_qa_grid.jpg`, and `runs_history.csv/md`, confirm `0 active sessions` when applicable, and present the full report/audit automatically.
 
 ## References
+- [LESSONS_LEARNED_AND_GUARDRAILS.md](references/LESSONS_LEARNED_AND_GUARDRAILS.md) — **Living failure-modes & guardrails registry (MANDATORY)**
 - [TEACHER_RECORDING_CHECKLIST.md](references/TEACHER_RECORDING_CHECKLIST.md)
 - [AUDIO_SPEC.md](references/AUDIO_SPEC.md)
 - [teacher_config.example.json](templates/teacher_config.example.json)
