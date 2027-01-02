@@ -12,17 +12,19 @@ Fast post-cut engine for already-rendered teacher lectures (1080p H.264 MP4):
        - dead_filler (extended searching/muttering/coughing/off-topic interruption).
   4. Strict frame-aligned Keep-EDL builder (fps=25, gap_tol = max(0, min_silence - 2*keep_pad))
      + secondary -32 dB intra-segment silence pass.
-  5. Exact PTS-locked GPU batch trim using `-copyts` + `select='between(t,...)'`
-     + BT.709 TV-range color tags + `-r 25 -fps_mode cfr -video_track_timescale 90000`
-     + `-cq 27 -b:v 0 -maxrate 4M -bufsize 8M` + per-batch ffprobe frame-count check
+  5. Exact IDR-snapped GPU batch trim (`-noaccurate_seek -ss` + `between(n,...)` + `-frames:v`,
+     ZERO `-copyts`/`-t` drift, strict `actual_frames == exp_frames` 0-error check, optional
+     single-pass `--overlay-patches-json` PNG overlays) + BT.709 TV-range color tags
+     + `-r 25 -fps_mode cfr -video_track_timescale 90000` + `-cq 26 -b:v 0 -maxrate 4M -bufsize 8M`
      + streaming zero-click PCM splice (`audio_pipeline.splice_pcm_edl`) + 192k fast AAC.
-  6. Full 7-gate Post-Cut QA (silence>=2s==0, av_sync_dur_diff<=0.15s, edl_dur_diff<=0.50s,
-     LUFS, TP, 3-window audio_mute_holes, 3-window cam_flashes, sanity caps) + overlap-free SRT.
+  6. Full 7-gate Post-Cut QA (silence>=2s==0, av_sync_dur_diff<=0.08s, edl_dur_diff<=0.08s,
+     LUFS, TP, 3-window audio_mute_holes, 3-window cam_flashes, sanity caps) + word-rebuilt zero-leak SRT.
 """
 from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 import pathlib
@@ -49,6 +51,7 @@ from audio_pipeline import (
     run_cmd,
     splice_pcm_edl,
 )
+from hw_profile import detect_hw_profile
 from transcript_context import _fmt_srt, _fmt_ts, _linux_cuda_ld_library_path, _load_gemini_api_key
 
 
@@ -77,6 +80,58 @@ def _get_stream_start_and_durs(probe: Dict[str, Any]) -> Tuple[float, float, flo
         elif ct == "audio" and a_dur == 0.0:
             a_dur = float(st.get("duration") or fmt_dur)
     return v_start, (v_dur or fmt_dur), (a_dur or fmt_dur)
+
+
+def _get_video_nb_frames(probe: Dict[str, Any]) -> int:
+    """Return v:0 nb_frames from ffprobe JSON, or 0 if unavailable."""
+    for st in probe.get("streams", []):
+        if st.get("codec_type") == "video":
+            raw = st.get("nb_frames")
+            if raw not in (None, "", "N/A"):
+                try:
+                    n = int(raw)
+                    if n > 0:
+                        return n
+                except (TypeError, ValueError):
+                    pass
+    return 0
+
+
+def _clamp_dur_to_video_frames(total_dur: float, nb_frames: int, fps: int, safety_frames: int = 2) -> float:
+    """Clamp total_dur <= (nb_frames - safety_frames) / fps so the final batch never seeks past v:0 EOF."""
+    if nb_frames > safety_frames + 10 and fps > 0:
+        max_v_dur = (nb_frames - safety_frames) / float(fps)
+        if total_dur > max_v_dur:
+            return max_v_dur
+    return total_dur
+
+
+def _probe_idr_pts(mp4_path: pathlib.Path) -> List[float]:
+    """Return sorted PTS (seconds) of all IDR/keyframe packets in v:0 (~1-2s on 106-min MP4)."""
+    r = run_cmd([
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "packet=pts_time,flags",
+        "-of", "csv=p=0", str(mp4_path),
+    ], check=False, timeout=180.0)
+    idrs: List[float] = []
+    for line in (r.stdout or "").splitlines():
+        parts = line.split(",")
+        if len(parts) >= 2 and "K" in parts[1]:
+            try:
+                idrs.append(float(parts[0].strip()))
+            except ValueError:
+                pass
+    idrs.sort()
+    return idrs
+
+
+def _find_prev_idr(idrs: List[float], target_pts: float) -> float:
+    """Largest IDR pts_time <= target_pts + 0.001 (binary search)."""
+    import bisect
+    if not idrs:
+        return 0.0
+    idx = bisect.bisect_right(idrs, target_pts + 0.001) - 1
+    return idrs[max(0, idx)]
 
 
 def _count_mp4_frames(mp4_path: pathlib.Path) -> int:
@@ -150,20 +205,43 @@ def _run_vad_and_word_whisper(
     vad_speech_pad_ms: int = 0,
     vad_min_speech_ms: int = 180,
 ) -> Dict[str, Any]:
-    """Run Silero VAD (speech_pad_ms=0 so keep_pad_sec is single source of truth) + word-level Whisper."""
+    """Run Silero VAD (speech_pad_ms=0 so keep_pad_sec is single source of truth) + word-level Whisper.
+    Auto-selects int8_float16 FIRST on <8 GB VRAM GPUs (prevents GTX 1650 VRAM spill stalls — G-07)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     res_json = out_dir / "_vad_whisper.json"
+    hw = detect_hw_profile()
+    vram_gb = float(hw.get("vram_gb") or 0.0)
+    pref_ctype = "int8_float16" if (0.0 < vram_gb < 8.0 or hw.get("whisper_compute_type") == "int8_float16") else "float16"
+    pref_bsz = int(hw.get("whisper_batch_size") or (8 if pref_ctype == "int8_float16" else 16))
+    if 0.0 < vram_gb < 8.0:
+        pref_bsz = min(pref_bsz, 8)
 
     worker_code = r"""
 import inspect, json, os, pathlib, sys, time
+if os.name == "nt":
+    os.environ.setdefault("HF_HOME", r"D:\gemini\cache\huggingface")
+    os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+    nvidia_root = pathlib.Path(sys.prefix) / "Lib" / "site-packages" / "nvidia"
+    if nvidia_root.exists():
+        dll_dirs = [str(p) for p in nvidia_root.glob("*/bin") if p.is_dir()]
+        if dll_dirs:
+            os.environ["PATH"] = os.pathsep.join(dll_dirs) + os.pathsep + os.environ.get("PATH", "")
+            if hasattr(os, "add_dll_directory"):
+                for d in dll_dirs:
+                    try:
+                        os.add_dll_directory(d)
+                    except Exception:
+                        pass
+
 import numpy as np
 import soundfile as sf
 
-wav16, out_json, model_name, vad_th_s, vad_msil_s, vad_pad_s, vad_mspd_s = sys.argv[1:8]
+wav16, out_json, model_name, vad_th_s, vad_msil_s, vad_pad_s, vad_mspd_s, pref_ctype, pref_bsz_s = sys.argv[1:10]
 vad_th = float(vad_th_s)
 vad_msil = int(vad_msil_s)
 vad_pad = int(vad_pad_s)
 vad_mspd = int(vad_mspd_s)
+pref_bsz = max(1, int(pref_bsz_s))
 
 audio, sr = sf.read(wav16, dtype="float32")
 if audio.ndim > 1:
@@ -217,9 +295,14 @@ from faster_whisper import WhisperModel
 
 attempts = []
 if ctranslate2.get_cuda_device_count() > 0:
-    attempts.append((model_name, "cuda", "float16"))
-    attempts.append((model_name, "cuda", "int8_float16"))
-    attempts.append(("medium", "cuda", "int8_float16"))
+    if pref_ctype == "int8_float16":
+        attempts.append((model_name, "cuda", "int8_float16"))
+        attempts.append(("medium", "cuda", "int8_float16"))
+        attempts.append((model_name, "cuda", "float16"))
+    else:
+        attempts.append((model_name, "cuda", "float16"))
+        attempts.append((model_name, "cuda", "int8_float16"))
+        attempts.append(("medium", "cuda", "int8_float16"))
 attempts.append(("small", "cpu", "int8"))
 
 segments = []
@@ -246,7 +329,7 @@ for m_name, dev, ctype in attempts:
                 raise RuntimeError("BatchedInferencePipeline lacks word_timestamps")
             kw_p = {k: v for k, v in anti_loop.items() if k in sig_p}
             segs_it, info = pipe.transcribe(
-                audio, language="ar", batch_size=(16 if dev == "cuda" else 4),
+                audio, language="ar", batch_size=(pref_bsz if dev == "cuda" else 4),
                 beam_size=1, vad_filter=True, word_timestamps=True, **kw_p,
             )
             used_batched = True
@@ -324,6 +407,7 @@ print(f"OK vad={vad_backend} iv={len(speech_iv)} segs={len(segments)} words={len
             py_exe, "-c", worker_code,
             str(wav16), str(res_json), model_name,
             str(vad_threshold), str(vad_min_silence_ms), str(vad_speech_pad_ms), str(vad_min_speech_ms),
+            pref_ctype, str(pref_bsz),
         ],
         env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800,
     )
@@ -333,14 +417,20 @@ print(f"OK vad={vad_backend} iv={len(speech_iv)} segs={len(segments)} words={len
     return json.loads(res_json.read_text(encoding="utf-8"))
 
 
-def _gemini_editorial_post(payload_dict: Dict[str, Any], api_key: str, timeout: int = 120) -> Tuple[Dict[str, Any], str]:
-    """POST to Gemini with live model fallback (gemini-flash-latest -> 3.8-flash -> 3.5-flash-lite)."""
+def _gemini_editorial_post(
+    payload_dict: Dict[str, Any],
+    api_key: str,
+    timeout: int = 120,
+    pinned_primary: str = "gemini-flash-latest",
+) -> Tuple[Dict[str, Any], str]:
+    """POST to Gemini pinning one primary model; fallback ONLY on 429/500/503 (or 404)."""
     headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
-    models = [
+    all_models = [
         ("gemini-flash-latest", "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent"),
         ("gemini-3.8-flash", "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent"),
         ("gemini-3.5-flash-lite", "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"),
     ]
+    models = sorted(all_models, key=lambda x: 0 if x[0] == pinned_primary else 1)
     payload_think = json.dumps(payload_dict).encode("utf-8")
     no_think_dict = json.loads(payload_think.decode("utf-8"))
     if isinstance(no_think_dict.get("generationConfig"), dict):
@@ -358,7 +448,7 @@ def _gemini_editorial_post(payload_dict: Dict[str, Any], api_key: str, timeout: 
                 last_exc = exc
                 if exc.code == 400 and body_try is payload_think:
                     continue
-                if idx < len(models) - 1 and exc.code in (400, 404, 429, 500, 503):
+                if idx < len(models) - 1 and exc.code in (404, 429, 500, 503):
                     break
                 raise
     if last_exc:
@@ -418,6 +508,85 @@ def _snap_cut_to_words(
     return round(snapped_s, 3), round(snapped_e, 3)
 
 
+def _build_micro_utterances(words: List[Dict[str, Any]], gap_split_sec: float = 0.40) -> List[Dict[str, Any]]:
+    """Pre-split Whisper words[] into micro-utterances at >= gap_split_sec pauses (never 30s blobs!)."""
+    if not words:
+        return []
+    ordered = sorted(words, key=lambda w: float(w["start"]))
+    utts: List[Dict[str, Any]] = []
+    cur: List[Dict[str, Any]] = [ordered[0]]
+    for w in ordered[1:]:
+        gap = float(w["start"]) - float(cur[-1]["end"])
+        if gap >= gap_split_sec or len(cur) >= 24:
+            utts.append({
+                "id": len(utts),
+                "start": round(float(cur[0]["start"]), 3),
+                "end": round(float(cur[-1]["end"]), 3),
+                "text": " ".join(str(x["word"]).strip() for x in cur if str(x["word"]).strip()),
+            })
+            cur = [w]
+        else:
+            cur.append(w)
+    if cur:
+        utts.append({
+            "id": len(utts),
+            "start": round(float(cur[0]["start"]), 3),
+            "end": round(float(cur[-1]["end"]), 3),
+            "text": " ".join(str(x["word"]).strip() for x in cur if str(x["word"]).strip()),
+        })
+    return utts
+
+
+def _group_contiguous_cut_ids(cids: List[int], max_gap: int = 0) -> List[List[int]]:
+    """Split sorted unique utterance IDs into contiguous runs (default max_gap=0 => consecutive IDs only)
+    so disjoint picks like [10, 11, 45, 46] NEVER delete teaching utterances 12..44."""
+    uniq = sorted({int(i) for i in cids})
+    if not uniq:
+        return []
+    runs: List[List[int]] = [[uniq[0]]]
+    for cid in uniq[1:]:
+        if cid - runs[-1][-1] <= (1 + max_gap):
+            runs[-1].append(cid)
+        else:
+            runs.append([cid])
+    return runs
+
+
+def _snap_to_silence_gap(
+    cs: float,
+    ce: float,
+    words: List[Dict[str, Any]],
+    total_dur: float,
+    min_gap_sec: float = 0.25,
+) -> Tuple[float, float]:
+    """Snap cut edges to nearest surrounding >= min_gap_sec silence gap so no word is ever clipped."""
+    if not words:
+        return max(0.0, cs), min(total_dur, ce)
+    ordered = sorted(words, key=lambda w: float(w["start"]))
+    gaps: List[Tuple[float, float]] = []
+    if float(ordered[0]["start"]) >= min_gap_sec:
+        gaps.append((0.0, float(ordered[0]["start"])))
+    for a, b in zip(ordered, ordered[1:]):
+        gs, ge = float(a["end"]), float(b["start"])
+        if ge - gs >= min_gap_sec:
+            gaps.append((gs, ge))
+    if total_dur - float(ordered[-1]["end"]) >= min_gap_sec:
+        gaps.append((float(ordered[-1]["end"]), total_dur))
+
+    snapped_s, snapped_e = max(0.0, cs), min(total_dur, ce)
+    left_gaps = [g for g in gaps if g[0] <= cs + 0.35 and g[1] >= cs - 1.20]
+    if left_gaps:
+        best_l = min(left_gaps, key=lambda g: abs(g[0] - cs))
+        snapped_s = max(0.0, best_l[0] + 0.04)
+    right_gaps = [g for g in gaps if g[1] >= ce - 0.35 and g[0] <= ce + 1.20]
+    if right_gaps:
+        best_r = min(right_gaps, key=lambda g: abs(g[1] - ce))
+        snapped_e = min(total_dur, best_r[1] - 0.04)
+    if snapped_e <= snapped_s + 0.20:
+        return _snap_cut_to_words(cs, ce, words, total_dur)
+    return round(snapped_s, 3), round(snapped_e, 3)
+
+
 def detect_semantic_cuts_gemini(
     segments: List[Dict[str, Any]],
     words: List[Dict[str, Any]],
@@ -426,66 +595,74 @@ def detect_semantic_cuts_gemini(
     max_total_cut_pct: float = 15.0,
     api_key: str = "",
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Detect editor directives, retakes, and dead filler using parallel 5-min Gemini chunks (60s overlap)."""
+    """Detect editor directives, retakes, crew banter & dead filler using micro-utterance IDs."""
     key = api_key or _load_gemini_api_key()
-    if not key or not segments:
+    if not key or (not segments and not words):
         return [], {"enabled": bool(key), "chunks": 0, "raw_cuts": 0, "approved_cuts": 0, "model_used": "", "errors": []}
 
-    # Build 5-minute windows (300s) with 60s overlap (catches directives after long pauses!)
+    utts = _build_micro_utterances(words, gap_split_sec=0.40) if words else [
+        {"id": i, "start": float(s["start"]), "end": float(s["end"]), "text": str(s.get("text", ""))}
+        for i, s in enumerate(segments)
+    ]
+    if not utts:
+        return [], {"enabled": True, "chunks": 0, "raw_cuts": 0, "approved_cuts": 0, "model_used": "", "errors": []}
+    utt_by_id = {u["id"]: u for u in utts}
+
+    # Build 5-minute windows (300s) with 60s overlap
     chunks: List[List[Dict[str, Any]]] = []
     cur: List[Dict[str, Any]] = []
-    win_start = float(segments[0]["start"])
-    for s in segments:
-        cur.append(s)
-        if float(s["end"]) - win_start >= 300.0:
+    win_start = float(utts[0]["start"])
+    for u in utts:
+        cur.append(u)
+        if float(u["end"]) - win_start >= 300.0:
             chunks.append(cur)
-            overlap = [x for x in cur if float(x["end"]) >= float(s["end"]) - 60.0]
+            overlap = [x for x in cur if float(x["end"]) >= float(u["end"]) - 60.0]
             cur = list(overlap)
-            win_start = float(overlap[0]["start"]) if overlap else float(s["end"])
+            win_start = float(overlap[0]["start"]) if overlap else float(u["end"])
     if cur:
         chunks.append(cur)
 
-    def _build_chunk_transcript(ch_segs: List[Dict[str, Any]]) -> str:
+    def _build_chunk_transcript(ch_utts: List[Dict[str, Any]]) -> str:
         lines: List[str] = []
         prev_end: Optional[float] = None
-        for s in ch_segs:
-            st, en = float(s["start"]), float(s["end"])
+        for u in ch_utts:
+            st, en = float(u["start"]), float(u["end"])
             if prev_end is not None and (st - prev_end) >= 1.2:
-                lines.append(f"[SILENCE {st - prev_end:.1f}s from {prev_end:.1f}s to {st:.1f}s]")
-            lines.append(f"[t={st:.1f}s - {en:.1f}s] {s['text']}")
-            sw = s.get("words") or []
-            if sw and (en - st) >= 6.0:
-                w_compact = " ".join(f"{w['word']}({float(w['start']):.1f})" for w in sw[:250])
-                lines.append(f"  WORDS: {w_compact}")
+                lines.append(f"[GAP {st - prev_end:.1f}s from {prev_end:.1f}s to {st:.1f}s]")
+            lines.append(f"[u={u['id']} | {st:.1f}-{en:.1f}s] {u['text']}")
             prev_end = en
         return "\n".join(lines)
 
     models_seen: List[str] = []
+    chunk_models: Dict[str, str] = {}
     m_lock = threading.Lock()
 
     def _run_chunk(item: Tuple[int, List[Dict[str, Any]]]) -> Tuple[List[Dict[str, Any]], Optional[str]]:
-        ci, ch_segs = item
-        c_start = float(ch_segs[0]["start"])
-        c_end = float(ch_segs[-1]["end"])
-        tr_text = _build_chunk_transcript(ch_segs)
+        ci, ch_utts = item
+        valid_ids = {u["id"] for u in ch_utts}
+        c_start = float(ch_utts[0]["start"])
+        c_end = float(ch_utts[-1]["end"])
+        tr_text = _build_chunk_transcript(ch_utts)
         prompt = (
             f"You are a STRICT senior video editor cutting chunk {ci + 1}/{len(chunks)} "
             f"(from {c_start:.1f}s to {c_end:.1f}s) of an Egyptian Arabic teacher lecture.\n"
-            "Your job is to catch EVERY moment that MUST be removed so students only see clean, tight teaching.\n\n"
+            "Return the EXACT utterance IDs (`cut_ids`) that MUST be cut — DO NOT guess timestamps!\n\n"
             "Cut ONLY these 3 categories:\n"
-            "1. `editor_directive` — The teacher speaks to the editor OR mentions editing/cutting/skipping "
-            "(examples: 'إحنا هنقص اللي أنا بقلبه ده', 'قص الحتة دي', 'شيل الجزء ده', 'دي هتتقص في المونتاج', 'اقطع هنا', 'مش هينفع دي'). "
-            "CRITICAL: Cut BOTH the offending pause/page-flip/mistake right before/after AND the directive sentence itself!\n"
-            "2. `retake` — The teacher stumbles, restarts a sentence/question, or says a retake cue "
-            "('هنعيد تاني', 'سنعيد 34 تاني', 'نعيد تاني', 'معلش هعيد', 'اتلخبطت', 'غلطت', 'لا استنى'). "
-            "Cut the abandoned/wrong attempt AND the retake cue phrase — keep ONLY the clean final explanation!\n"
-            "3. `dead_filler` — Extended silent/muttered page-searching, coughing, phone/door interruptions, or off-topic dead time with zero teaching value.\n\n"
-            "RULES:\n"
-            "- Be CONSERVATIVE on real teaching: NEVER cut valid explanations, intentional pedagogical repetition for emphasis, or Q&A.\n"
-            f"- Every start_sec and end_sec MUST be numeric seconds strictly between {c_start:.1f} and {c_end:.1f}, taken from [t=.. - ..], [SILENCE ...], or word timestamps.\n"
-            "- Include a short verbatim `text_excerpt` and concise `reason`.\n"
+            "1. `editor_directive` — Teacher speaks to the editor/production crew OR asks to cut/skip a segment "
+            "(examples: 'إحنا هنقص اللي أنا بقلبه ده', 'قص الحتة دي', 'شيل الجزء ده', 'دي هتتقص في المونتاج', 'اقطع هنا').\n"
+            "2. `retake` — Teacher stumbles, restarts a sentence/question, or says a retake cue "
+            "('هنعيد تاني', 'نعيد 34 تاني', 'معلش هعيد', 'اتلخبطت', 'غلطت', 'لا استنى'). "
+            "Include ALL abandoned/wrong attempt utterance IDs AND the retake cue ID — keep ONLY the clean final take!\n"
+            "3. `dead_filler` — Crew banter / off-topic studio side-talk "
+            "(POSITIVE examples to CUT: 'تعالوا اشربوا شاي', 'شاي', 'قهوة', 'شباب المنصة', 'اضحكوا', phone/door interruptions, "
+            "extended muttered page-searching, coughing).\n\n"
+            "CRITICAL NEGATIVE EXAMPLES — DO NOT CUT:\n"
+            "- NEVER cut Arabic vocabulary synonym explanations like 'لو شلناه وحطينا مكانه / بيجي بدالها / معناها' as `editor_directive`! "
+            "Those are English exam explanations, NOT editing instructions.\n"
+            "- NEVER cut reading/MCQ example sentences mentioning 'screen time', 'phone', 'focus', 'study', 'social media', 'AI', etc. as `dead_filler`!\n"
+            "- NEVER cut real teaching, intentional pedagogical repetition for emphasis, or Q&A.\n"
             "- Return STRICT JSON ONLY (no markdown):\n"
-            '{"cuts":[{"start_sec":123.4,"end_sec":140.2,"category":"editor_directive|retake|dead_filler","confidence":0.95,"text_excerpt":"...","reason":"..."}]}\n\n'
+            '{"cuts":[{"cut_ids":[42,43],"category":"editor_directive|retake|dead_filler","confidence":0.95,"text_excerpt":"...","reason":"..."}]}\n\n'
             f"Transcript:\n{tr_text}"
         )
         payload = {
@@ -499,14 +676,44 @@ def detect_semantic_cuts_gemini(
         last_err = None
         for attempt in range(2):
             try:
-                body, used_model = _gemini_editorial_post(payload, key, timeout=120)
+                body, used_model = _gemini_editorial_post(payload, key, timeout=120, pinned_primary="gemini-flash-latest")
                 with m_lock:
+                    chunk_models[f"chunk_{ci + 1}"] = used_model
                     if used_model not in models_seen:
                         models_seen.append(used_model)
                 txt = _extract_gemini_text(body)
                 parsed = _parse_json_lenient(txt)
                 raw = parsed.get("cuts") or []
-                return [x for x in raw if isinstance(x, dict)], None
+                mapped: List[Dict[str, Any]] = []
+                for x in raw:
+                    if not isinstance(x, dict):
+                        continue
+                    cids = [
+                        int(i)
+                        for i in (x.get("cut_ids") or [])
+                        if (not isinstance(i, bool))
+                        and isinstance(i, (int, float))
+                        and int(i) in valid_ids
+                        and int(i) in utt_by_id
+                    ]
+                    if cids:
+                        runs = _group_contiguous_cut_ids(cids, max_gap=0)
+                        for run in runs:
+                            cs = float(utt_by_id[run[0]]["start"])
+                            ce = float(utt_by_id[run[-1]]["end"])
+                            run_excerpt = " ".join(utt_by_id[i]["text"] for i in run)[:160]
+                            mapped.append({
+                                "start_sec": cs,
+                                "end_sec": ce,
+                                "cut_ids": run,
+                                "category": x.get("category", "dead_filler"),
+                                "confidence": x.get("confidence", 0.0),
+                                "text_excerpt": (x.get("text_excerpt") if len(runs) == 1 else "") or run_excerpt,
+                                "reason": x.get("reason", ""),
+                            })
+                    elif "start_sec" in x and "end_sec" in x:
+                        print(f"      [GEMINI] WARN: dropped guessed-timestamp cut without valid cut_ids in chunk {ci + 1}", flush=True)
+                return mapped, None
             except Exception as exc:
                 last_err = f"chunk{ci + 1}_try{attempt + 1}: {str(exc)[:160]}"
         return [], last_err
@@ -530,7 +737,7 @@ def detect_semantic_cuts_gemini(
         cat = str(c.get("category", "dead_filler")).strip()
         if cat not in ("editor_directive", "retake", "dead_filler"):
             cat = "dead_filler"
-        if cs < 0 or ce <= cs + 0.35 or cs >= total_dur:
+        if cs < 0 or ce <= cs + 0.30 or cs >= total_dur:
             continue
         dur = ce - cs
         max_single = 120.0 if (cat == "editor_directive" and conf >= 0.90) else 60.0
@@ -542,8 +749,8 @@ def detect_semantic_cuts_gemini(
             continue
         if cs < intro_guard_sec and not (cat == "editor_directive" and conf >= 0.90):
             continue
-        ss, se = _snap_cut_to_words(cs, min(total_dur, ce), words, total_dur)
-        if (se - ss) < 0.35:
+        ss, se = _snap_to_silence_gap(cs, min(total_dur, ce), words, total_dur, min_gap_sec=0.25)
+        if (se - ss) < 0.30:
             continue
         candidates.append({
             "start_sec": ss,
@@ -591,6 +798,8 @@ def detect_semantic_cuts_gemini(
     meta = {
         "enabled": True,
         "model_used": ",".join(models_seen),
+        "chunk_models": chunk_models,
+        "utterances": len(utts),
         "chunks": len(chunks),
         "raw_cuts": len(raw_cuts),
         "approved_cuts": len(approved),
@@ -730,6 +939,29 @@ def build_strict_keep_edl(
     }
 
 
+def _map_patch_enable_expr(
+    patch_start_src: float,
+    patch_end_src: float,
+    batch_segs: List[Dict[str, Any]],
+    fps: int = 25,
+) -> Optional[str]:
+    """Map a source-timeline [start, end] patch interval onto batch-local post-setpts output seconds."""
+    terms: List[str] = []
+    acc_f = 0
+    for s in batch_segs:
+        fa, fb = int(s["f_start"]), int(s["f_end"])
+        seg_len_f = fb - fa
+        sa, sb = fa / float(fps), fb / float(fps)
+        oa = max(sa, patch_start_src)
+        ob = min(sb, patch_end_src)
+        if ob > oa + (0.5 / fps):
+            t0 = acc_f / float(fps) + (oa - sa)
+            t1 = acc_f / float(fps) + (ob - sa)
+            terms.append(f"between(t\\,{t0:.3f}\\,{t1:.3f})")
+        acc_f += seg_len_f
+    return "+".join(terms) if terms else None
+
+
 def _render_video_batches(
     input_mp4: pathlib.Path,
     edl: List[Dict[str, Any]],
@@ -737,13 +969,23 @@ def _render_video_batches(
     v_start_time: float = 0.0,
     total_dur: float = 0.0,
     fps: int = 25,
-    batch_size: int = 12,
+    batch_size: int = 15,
     max_workers: int = 2,
+    overlay_patches: Optional[List[Dict[str, Any]]] = None,
+    batch_indices: Optional[List[int]] = None,
 ) -> Tuple[List[pathlib.Path], Dict[str, Any]]:
-    """PTS-locked frame-accurate batch trim (`-copyts` + `select='between(t,...)'` + BT.709 + ffprobe frame check)."""
+    """IDR-snapped zero-frame-error batch trim (`-noaccurate_seek -ss` + `between(n,...)` + `-frames:v`).
+    Zero `-copyts`/`-t` drift, strict `actual_frames == exp_frames` (tolerance=0), optional single-pass PNG patches."""
     batch_dir = work_dir / "_batches"
     batch_dir.mkdir(parents=True, exist_ok=True)
-    batches: List[List[Dict[str, Any]]] = [edl[i : i + batch_size] for i in range(0, len(edl), batch_size)]
+    eff_bs = max(1, min(20, int(batch_size)))  # stay safely under av_expr_parse recursion limit!
+    batches: List[List[Dict[str, Any]]] = [edl[i : i + eff_bs] for i in range(0, len(edl), eff_bs)]
+    patches = overlay_patches or []
+
+    t_idr = time.time()
+    idr_pts_list = _probe_idr_pts(input_mp4)
+    print(f"      [TRIM] Probed {len(idr_pts_list)} IDR keyframes in {time.time() - t_idr:.1f}s (batch_size={eff_bs}, patches={len(patches)})", flush=True)
+
     lock = threading.Lock()
     stats: Dict[str, Any] = {
         "batches": len(batches),
@@ -760,61 +1002,123 @@ def _render_video_batches(
     bt709_sp = "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
 
     def _run_batch(bi: int, segs: List[Dict[str, Any]]) -> None:
-        b_start = int(segs[0]["f_start"]) / float(fps)
-        b_end = int(segs[-1]["f_end"]) / float(fps)
-        seek_s = max(0.0, b_start - 1.0)
-        seek_dur = (b_end - seek_s) + 3.0
+        b_start_pts = (int(segs[0]["f_start"]) / float(fps)) + v_start_time
+        idr_pts = _find_prev_idr(idr_pts_list, b_start_pts)
+        idr_f = int(round((idr_pts - v_start_time) * fps))
+        while idr_f > int(segs[0]["f_start"]) and idr_pts_list:
+            # Step back one IDR if float rounding pushed idr_f past first frame
+            prev_pts = _find_prev_idr(idr_pts_list, idr_pts - 0.1)
+            if prev_pts >= idr_pts:
+                idr_f = 0
+                idr_pts = 0.0
+                break
+            idr_pts = prev_pts
+            idr_f = int(round((idr_pts - v_start_time) * fps))
+        idr_f = max(0, idr_f)
+        ss_arg = (idr_pts + 0.005) if idr_pts > 0.02 else 0.0
+
         exp_frames = sum(int(s["f_end"]) - int(s["f_start"]) for s in segs)
         terms = [
-            f"between(t\\,{(int(s['f_start']) / float(fps) + v_start_time - 0.015):.4f}\\,{(int(s['f_end']) / float(fps) + v_start_time - 0.025):.4f})"
+            f"between(n\\,{int(s['f_start']) - idr_f}\\,{int(s['f_end']) - idr_f - 1})"
             for s in segs
+            if int(s["f_end"]) > int(s["f_start"])
         ]
         sel_expr = "+".join(terms)
         out_p = batch_dir / f"trim_b{bi:03d}.mp4"
         out_dur = exp_frames / float(fps)
         fc_file = batch_dir / f"fc_trim_{bi:03d}.txt"
 
-        fc_cuda = f"[0:v]hwdownload,format=nv12,format=yuv420p,select='{sel_expr}',setpts=N/{fps}/TB,{bt709_sp},format=yuv420p[vout]"
-        fc_cpu = f"[0:v]select='{sel_expr}',setpts=N/{fps}/TB,{bt709_sp},format=yuv420p[vout]"
-        timeout_s = max(180.0, out_dur * 6.0)
+        # Find any PNG overlay patches overlapping this batch
+        active_patches: List[Tuple[str, int, int, str]] = []
+        for p in patches:
+            png_p = pathlib.Path(str(p.get("png", "")))
+            if not png_p.exists():
+                continue
+            en_expr = _map_patch_enable_expr(float(p["start_src_sec"]), float(p["end_src_sec"]), segs, fps=fps)
+            if en_expr:
+                active_patches.append((str(png_p), int(p.get("x", 0)), int(p.get("y", 0)), en_expr))
 
+        patch_inputs: List[str] = []
+        patch_sig_items: List[Any] = []
+        for png_str, px, py, en_expr in active_patches:
+            patch_inputs.extend(["-i", png_str])
+            st_p = pathlib.Path(png_str).stat()
+            patch_sig_items.append([png_str, st_p.st_size, st_p.st_mtime_ns, px, py, en_expr])
+
+        in_size = input_mp4.stat().st_size if input_mp4.exists() else 0
+        sig_payload = json.dumps({
+            "in_size": in_size,
+            "fps": fps,
+            "v_start": round(v_start_time, 6),
+            "segs": [[int(s["f_start"]), int(s["f_end"])] for s in segs],
+            "patches": patch_sig_items,
+        }, sort_keys=True).encode("utf-8")
+        batch_sig = hashlib.sha256(sig_payload).hexdigest()[:20]
+        meta_p = batch_dir / f"trim_b{bi:03d}.meta.json"
+
+        def _write_batch_meta(actual_frames: int) -> None:
+            try:
+                meta_p.write_text(json.dumps({"sig": batch_sig, "frames": actual_frames}), encoding="utf-8")
+            except Exception:
+                pass
+
+        def _build_fc(cuda_mode: bool) -> str:
+            pre = "hwdownload,format=nv12,format=yuv420p," if cuda_mode else ""
+            if not active_patches:
+                return f"[0:v]{pre}select='{sel_expr}',setpts=N/{fps}/TB,{bt709_sp},format=yuv420p[vout]"
+            parts = [f"[0:v]{pre}select='{sel_expr}',setpts=N/{fps}/TB,format=yuv420p[base0]"]
+            prev = "base0"
+            for pi, (_, px, py, en_expr) in enumerate(active_patches):
+                nxt = f"base{pi + 1}"
+                parts.append(f"[{prev}][{pi + 1}:v]overlay=x={px}:y={py}:enable='{en_expr}':eof_action=repeat[{nxt}]")
+                prev = nxt
+            parts.append(f"[{prev}]{bt709_sp},format=yuv420p[vout]")
+            return ";".join(parts)
+
+        timeout_s = max(240.0, out_dur * 6.0)
         nvenc_args = [
-            "-c:v", "h264_nvenc", "-preset", "p2", "-cq", "27", "-b:v", "0",
+            "-c:v", "h264_nvenc", "-preset", "p2", "-cq", "26", "-b:v", "0",
             "-maxrate", "4M", "-bufsize", "8M", "-bf", "2",
             "-g", str(fps * 10), "-pix_fmt", "yuv420p", *color_flags,
         ]
-        # Instant resume if this exact batch already exists with exact frame count!
-        if out_p.exists() and out_p.stat().st_size > 1024:
-            pre_f = _count_mp4_frames(out_p)
-            if pre_f > 0 and abs(pre_f - exp_frames) <= 2:
-                with lock:
-                    stats["cuda_ok"] += 1
-                    stats["max_batch_frame_err"] = max(stats["max_batch_frame_err"], abs(pre_f - exp_frames))
-                print(f"      [TRIM] batch {bi + 1}/{len(batches)} reused ({pre_f}/{exp_frames}f)", flush=True)
-                out_paths[bi] = out_p
-                return
+        # Instant resume ONLY if exact 0-frame-error match AND matching (input, segs, patches) signature!
+        if out_p.exists() and out_p.stat().st_size > 1024 and meta_p.exists() and not batch_indices:
+            try:
+                prev_meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            except Exception:
+                prev_meta = {}
+            if prev_meta.get("sig") == batch_sig:
+                pre_f = _count_mp4_frames(out_p)
+                if pre_f == exp_frames:
+                    with lock:
+                        stats["cuda_ok"] += 1
+                    print(f"      [TRIM] batch {bi + 1}/{len(batches)} reused ({pre_f}/{exp_frames}f, sig={batch_sig[:8]})", flush=True)
+                    out_paths[bi] = out_p
+                    return
 
         fb_reason = ""
         ok = False
-        fc_file.write_text(fc_cuda, encoding="utf-8")
+        fc_file.write_text(_build_fc(cuda_mode=True), encoding="utf-8")
         cuda_cmd = [
             "ffmpeg", "-y", "-hide_banner",
-            "-copyts", "-ss", f"{seek_s:.4f}", "-t", f"{seek_dur:.4f}",
+            "-noaccurate_seek", "-ss", f"{ss_arg:.6f}",
+            "-reinit_filter", "0",
             "-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-c:v", "h264_cuvid",
-            "-i", str(input_mp4),
+            "-i", str(input_mp4), *patch_inputs,
             "-/filter_complex", str(fc_file), "-map", "[vout]",
+            "-frames:v", str(exp_frames),
             *nvenc_args, "-an", str(out_p),
         ]
         try:
             r = run_cmd(cuda_cmd, check=False, timeout=timeout_s)
             if r.returncode == 0 and out_p.exists() and out_p.stat().st_size > 1024:
                 actual_f = _count_mp4_frames(out_p)
-                if actual_f > 0 and abs(actual_f - exp_frames) <= 2:
+                if actual_f == exp_frames:
                     ok = True
+                    _write_batch_meta(actual_f)
                     with lock:
                         stats["cuda_ok"] += 1
-                        stats["max_batch_frame_err"] = max(stats["max_batch_frame_err"], abs(actual_f - exp_frames))
-                    print(f"      [TRIM] batch {bi + 1}/{len(batches)} ok (cuda, {actual_f}/{exp_frames}f)", flush=True)
+                    print(f"      [TRIM] batch {bi + 1}/{len(batches)} ok (cuda, {actual_f}/{exp_frames}f, patches={len(active_patches)})", flush=True)
                 else:
                     fb_reason = f"frame_mismatch:{actual_f}_vs_{exp_frames}"
             else:
@@ -823,42 +1127,65 @@ def _render_video_batches(
             fb_reason = "cuda_timeout"
 
         if not ok:
-            # FAST CPU-decode + GPU h264_nvenc encode (NO slow libx264 on 2 vCPU!)
-            fc_file.write_text(fc_cpu, encoding="utf-8")
+            # FAST CPU-decode + GPU h264_nvenc encode using identical IDR-snapped between(n)
+            fc_file.write_text(_build_fc(cuda_mode=False), encoding="utf-8")
             cpu_cmd = [
                 "ffmpeg", "-y", "-hide_banner",
-                "-copyts", "-ss", f"{seek_s:.4f}", "-t", f"{seek_dur:.4f}",
-                "-i", str(input_mp4),
+                "-noaccurate_seek", "-ss", f"{ss_arg:.6f}",
+                "-reinit_filter", "0",
+                "-i", str(input_mp4), *patch_inputs,
                 "-/filter_complex", str(fc_file), "-map", "[vout]",
+                "-frames:v", str(exp_frames),
                 *nvenc_args, "-an", str(out_p),
             ]
-            r2 = run_cmd(cpu_cmd, check=False, timeout=max(180.0, out_dur * 6.0))
+            r2 = run_cmd(cpu_cmd, check=False, timeout=timeout_s)
             actual_f = _count_mp4_frames(out_p) if (r2.returncode == 0 and out_p.exists()) else -1
-            if actual_f <= 0 or abs(actual_f - exp_frames) > 2:
-                # Guaranteed exact per-segment fallback using CPU-decode + h264_nvenc (50x faster than libx264!)
+            if actual_f != exp_frames:
+                # Guaranteed exact per-segment fallback using CPU-decode + h264_nvenc
                 seg_files = []
                 for si, s in enumerate(segs):
-                    ss_i = int(s["f_start"]) / float(fps)
+                    ss_i = (int(s["f_start"]) / float(fps)) + v_start_time
                     nf_i = int(s["f_end"]) - int(s["f_start"])
                     sp_i = batch_dir / f"trim_b{bi:03d}_s{si:02d}.mp4"
+                    seg_patches: List[Tuple[str, int, int, str]] = []
+                    for p in patches:
+                        png_p = pathlib.Path(str(p.get("png", "")))
+                        if not png_p.exists():
+                            continue
+                        en_e = _map_patch_enable_expr(float(p["start_src_sec"]), float(p["end_src_sec"]), [s], fps=fps)
+                        if en_e:
+                            seg_patches.append((str(png_p), int(p.get("x", 0)), int(p.get("y", 0)), en_e))
+                    sp_inputs: List[str] = []
+                    for png_str, _, _, _ in seg_patches:
+                        sp_inputs.extend(["-i", png_str])
+                    if not seg_patches:
+                        vf_args = ["-vf", f"setpts=N/{fps}/TB,{bt709_sp},format=yuv420p"]
+                    else:
+                        f_parts = [f"[0:v]setpts=N/{fps}/TB,format=yuv420p[s0]"]
+                        pr = "s0"
+                        for pi, (_, px, py, en_e) in enumerate(seg_patches):
+                            nx = f"s{pi + 1}"
+                            f_parts.append(f"[{pr}][{pi + 1}:v]overlay=x={px}:y={py}:enable='{en_e}':eof_action=repeat[{nx}]")
+                            pr = nx
+                        f_parts.append(f"[{pr}]{bt709_sp},format=yuv420p[svout]")
+                        vf_args = ["-filter_complex", ";".join(f_parts), "-map", "[svout]"]
                     rn = run_cmd([
                         "ffmpeg", "-y", "-hide_banner",
-                        "-ss", f"{ss_i:.4f}", "-i", str(input_mp4),
+                        "-ss", f"{ss_i:.4f}", "-reinit_filter", "0", "-i", str(input_mp4), *sp_inputs,
                         "-frames:v", str(nf_i),
-                        "-vf", f"setpts=N/{fps}/TB,{bt709_sp},format=yuv420p",
+                        *vf_args,
                         *nvenc_args, "-an", str(sp_i),
-                    ], check=False, timeout=120.0)
-                    if rn.returncode != 0 or not sp_i.exists():
-                        # Last-resort libx264 only if NVENC actually failed
+                    ], check=False, timeout=180.0)
+                    if rn.returncode != 0 or not sp_i.exists() or _count_mp4_frames(sp_i) != nf_i:
                         run_cmd([
                             "ffmpeg", "-y", "-hide_banner",
-                            "-ss", f"{ss_i:.4f}", "-i", str(input_mp4),
+                            "-ss", f"{ss_i:.4f}", "-reinit_filter", "0", "-i", str(input_mp4), *sp_inputs,
                             "-frames:v", str(nf_i),
-                            "-vf", f"setpts=N/{fps}/TB,{bt709_sp},format=yuv420p",
+                            *vf_args,
                             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
                             "-maxrate", "4M", "-bufsize", "8M",
                             "-g", str(fps * 10), "-pix_fmt", "yuv420p", *color_flags, "-an", str(sp_i),
-                        ], check=True, timeout=180.0)
+                        ], check=True, timeout=240.0)
                     seg_files.append(sp_i)
                 blist = batch_dir / f"trim_b{bi:03d}_list.txt"
                 blist.write_text("\n".join("file '" + p.as_posix().replace("'", "'\\''") + "'" for p in seg_files), encoding="utf-8")
@@ -870,16 +1197,20 @@ def _render_video_batches(
                 actual_f = _count_mp4_frames(out_p)
                 fb_reason = f"{fb_reason}|per_seg_nvenc"
             ferr = abs(actual_f - exp_frames) if actual_f > 0 else 999
+            if actual_f != exp_frames:
+                raise RuntimeError(f"STRICT 0-FRAME-ERROR FAILED on batch {bi + 1}: got {actual_f} vs expected {exp_frames} ({fb_reason})")
+            _write_batch_meta(actual_f)
             with lock:
                 stats["cpu_fallback"] += 1
-                stats["max_batch_frame_err"] = max(stats["max_batch_frame_err"], ferr if actual_f > 0 else 0)
+                stats["max_batch_frame_err"] = max(stats["max_batch_frame_err"], ferr)
                 k = fb_reason[:120] or "unknown"
                 stats["fallback_reasons"][k] = stats["fallback_reasons"].get(k, 0) + 1
             print(f"      [TRIM] batch {bi + 1}/{len(batches)} ok (nvenc-fb: {fb_reason}, {actual_f}/{exp_frames}f)", flush=True)
         out_paths[bi] = out_p
 
-    with ThreadPoolExecutor(max_workers=min(max_workers, max(1, len(batches)))) as ex:
-        for f in [ex.submit(_run_batch, bi, b) for bi, b in enumerate(batches)]:
+    run_list = [(bi, batches[bi]) for bi in (batch_indices if batch_indices is not None else range(len(batches))) if 0 <= bi < len(batches)]
+    with ThreadPoolExecutor(max_workers=min(max_workers, max(1, len(run_list)))) as ex:
+        for f in [ex.submit(_run_batch, bi, b) for bi, b in run_list]:
             f.result()
 
     return [p for p in out_paths if p is not None], stats
@@ -898,8 +1229,77 @@ def _remap_time(t_src: float, edl: List[Dict[str, Any]], fps: int = 25) -> Optio
     return None
 
 
-def _write_remapped_srt(segments: List[Dict[str, Any]], edl: List[Dict[str, Any]], out_srt: pathlib.Path, fps: int = 25) -> int:
+def _write_remapped_srt(
+    segments: List[Dict[str, Any]],
+    edl: List[Dict[str, Any]],
+    out_srt: pathlib.Path,
+    fps: int = 25,
+    words: Optional[List[Dict[str, Any]]] = None,
+) -> int:
+    """Rebuild zero-leak SRT strictly from kept words[] midpoints (falls back to segments if no words)."""
     blocks: List[str] = []
+    if words:
+        edl_map: List[Tuple[int, float, float, float, float]] = []
+        acc_out = 0.0
+        for si, s in enumerate(edl):
+            sa = int(s["f_start"]) / float(fps)
+            sb = int(s["f_end"]) / float(fps)
+            dur = max(0.0, sb - sa)
+            if dur > 0.0:
+                edl_map.append((si, sa, sb, acc_out, acc_out + dur))
+                acc_out += dur
+
+        # (out_start, out_end, word, seg_idx, clamped_src_start, clamped_src_end)
+        kept_words: List[Tuple[float, float, str, int, float, float]] = []
+        for w in words:
+            wt = str(w.get("word", "")).strip()
+            if not wt:
+                continue
+            ws, we = float(w["start"]), float(w["end"])
+            mid = 0.5 * (ws + we)
+            seg_hit = next(((si, sa, sb, oa, ob) for si, sa, sb, oa, ob in edl_map if (sa + 0.03) <= mid <= (sb - 0.03)), None)
+            if seg_hit is None:
+                continue
+            si, sa, sb, oa, ob = seg_hit
+            cws = max(sa, ws)
+            cwe = min(sb, we)
+            ns = oa + (cws - sa)
+            ne = min(ob, max(ns + 0.05, oa + (cwe - sa)))
+            if ne <= ns:
+                continue
+            kept_words.append((ns, ne, wt, si, cws, cwe))
+        kept_words.sort(key=lambda x: x[0])
+
+        cues: List[Tuple[float, float, str]] = []
+        cur: List[Tuple[float, float, str, int, float, float]] = []
+        for item in kept_words:
+            if not cur:
+                cur = [item]
+                continue
+            prev = cur[-1]
+            out_gap = item[0] - prev[1]
+            src_gap_across_cut = (item[3] != prev[3]) and ((item[4] - prev[5]) > 0.60)
+            cue_dur = item[1] - cur[0][0]
+            if out_gap > 0.60 or src_gap_across_cut or len(cur) >= 10 or cue_dur >= 3.5:
+                cues.append((cur[0][0], max(cur[0][0] + 0.25, prev[1]), " ".join(x[2] for x in cur)))
+                cur = [item]
+            else:
+                cur.append(item)
+        if cur:
+            cues.append((cur[0][0], max(cur[0][0] + 0.25, cur[-1][1]), " ".join(x[2] for x in cur)))
+
+        prev_ne = 0.0
+        idx = 1
+        for ns, ne, txt in cues:
+            ns = max(prev_ne, ns)
+            if ne <= ns + 0.15:
+                ne = ns + 0.35
+            blocks.append(f"{idx}\n{_fmt_srt(ns)} --> {_fmt_srt(ne)}\n{txt}\n")
+            prev_ne = ne
+            idx += 1
+        out_srt.write_text("\n".join(blocks), encoding="utf-8")
+        return idx - 1
+
     idx = 1
     prev_ne = 0.0
     for seg in segments:
@@ -1059,8 +1459,11 @@ def main() -> None:
     ap.add_argument("--keep-pad", type=float, default=0.15)
     ap.add_argument("--intro-guard", type=float, default=60.0)
     ap.add_argument("--fps", type=int, default=25)
-    ap.add_argument("--batch-size", type=int, default=12)
+    ap.add_argument("--batch-size", type=int, default=15)
     ap.add_argument("--workers", type=int, default=2)
+    ap.add_argument("--cuts-json", default="")
+    ap.add_argument("--overlay-patches-json", default="")
+    ap.add_argument("--smoke-batches", default="", help="Optional comma-separated batch indices for smoke testing")
     ap.add_argument("--no-gemini", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
@@ -1073,9 +1476,18 @@ def main() -> None:
     work.mkdir(parents=True, exist_ok=True)
 
     probe = probe_media(in_mp4)
-    total_dur = get_duration(probe)
-    v_start_time, _, _ = _get_stream_start_and_durs(probe)
-    print(f"[SMART-CUT] Input: {in_mp4.name} ({total_dur:.1f}s = {total_dur/60:.2f}m, v_start={v_start_time:.4f}s)", flush=True)
+    raw_total_dur = get_duration(probe)
+    v_start_time, v_dur_hdr, a_dur_hdr = _get_stream_start_and_durs(probe)
+    v_nb_frames = _get_video_nb_frames(probe)
+    if v_nb_frames <= 0:
+        v_nb_frames = _count_mp4_frames(in_mp4)
+    total_dur = _clamp_dur_to_video_frames(min(raw_total_dur, v_dur_hdr or raw_total_dur), v_nb_frames, args.fps, safety_frames=2)
+    eof_clamped = (raw_total_dur - total_dur) > 0.01
+    print(
+        f"[SMART-CUT] Input: {in_mp4.name} (hdr={raw_total_dur:.2f}s, v_nb_frames={v_nb_frames}, safe_dur={total_dur:.2f}s"
+        f"{' [EOF-CLAMPED]' if eof_clamped else ''}, v_start={v_start_time:.4f}s)",
+        flush=True,
+    )
 
     # 1. Extract dual WAVs (reuse if already extracted cleanly on warm VM!)
     wav48 = work / "full_48k.wav"
@@ -1107,12 +1519,23 @@ def main() -> None:
     words = vw["words"]
     print(f"[2/6] VAD+Whisper ready in {t_vw}s | speech_iv={len(speech_iv)} | segs={len(segments)} | words={len(words)}", flush=True)
 
-    # 3. Gemini Semantic Editorial Cuts (60s overlap, 250 words, 15% cap, auto-cache!)
+    # 3. Gemini Semantic Editorial Cuts (micro-utterance IDs, or explicit --cuts-json override!)
     t_g0 = time.time()
     sem_cuts: List[Dict[str, Any]] = []
     sem_meta: Dict[str, Any] = {"enabled": False, "model_used": "", "chunks": 0, "raw_cuts": 0, "approved_cuts": 0, "approved_cut_sec": 0.0, "approved_cut_pct": 0.0, "errors": []}
     gem_cache = work / "_gemini_cuts.json"
-    if not args.no_gemini:
+    if args.cuts_json:
+        loaded = json.loads(pathlib.Path(args.cuts_json).read_text(encoding="utf-8-sig"))
+        sem_cuts = loaded["cuts"] if isinstance(loaded, dict) and "cuts" in loaded else list(loaded)
+        tot_sc = round(sum(float(c.get("duration_sec", float(c["end_sec"]) - float(c["start_sec"]))) for c in sem_cuts), 2)
+        sem_meta = {
+            "enabled": True, "model_used": "manual_override", "chunks": 0,
+            "raw_cuts": len(sem_cuts), "approved_cuts": len(sem_cuts),
+            "approved_cut_sec": tot_sc, "approved_cut_pct": round(100.0 * tot_sc / max(1.0, total_dur), 2),
+            "errors": [],
+        }
+        print(f"[3/6] Loaded {len(sem_cuts)} explicit cuts from {args.cuts_json} ({tot_sc}s)", flush=True)
+    elif not args.no_gemini:
         if gem_cache.exists() and gem_cache.stat().st_size > 10:
             try:
                 gc = json.loads(gem_cache.read_text(encoding="utf-8"))
@@ -1174,11 +1597,29 @@ def main() -> None:
             str(final_m4a),
         ], check=True, timeout=300.0)
 
+    overlay_patches: List[Dict[str, Any]] = []
+    if args.overlay_patches_json:
+        overlay_patches = json.loads(pathlib.Path(args.overlay_patches_json).read_text(encoding="utf-8-sig"))
+        print(f"[5/6] Loaded {len(overlay_patches)} single-pass overlay patches from {args.overlay_patches_json}", flush=True)
+
+    smoke_idx: Optional[List[int]] = None
+    if args.smoke_batches:
+        smoke_idx = [int(x.strip()) for x in args.smoke_batches.split(",") if x.strip().isdigit()]
+        print(f"[SMOKE] Running ONLY batches {smoke_idx}...", flush=True)
+        batch_paths, trim_stats = _render_video_batches(
+            in_mp4, edl, work, v_start_time=v_start_time, total_dur=total_dur,
+            fps=args.fps, batch_size=args.batch_size, max_workers=args.workers,
+            overlay_patches=overlay_patches, batch_indices=smoke_idx,
+        )
+        print(f"[SMOKE] OK! {trim_stats}", flush=True)
+        return
+
     with ThreadPoolExecutor(max_workers=1) as aex:
         afut = aex.submit(_audio_job)
         batch_paths, trim_stats = _render_video_batches(
             in_mp4, edl, work, v_start_time=v_start_time, total_dur=total_dur,
             fps=args.fps, batch_size=args.batch_size, max_workers=args.workers,
+            overlay_patches=overlay_patches,
         )
         afut.result()
     t_tr = round(time.time() - t_tr0, 2)
@@ -1208,13 +1649,13 @@ def main() -> None:
     cam_flashes, audio_mute_holes = _run_3win_flash_and_mute_qa(out_mp4, out_dur)
     srt_count = 0
     if args.srt_out:
-        srt_count = _write_remapped_srt(segments, edl, pathlib.Path(args.srt_out), fps=args.fps)
+        srt_count = _write_remapped_srt(segments, edl, pathlib.Path(args.srt_out), fps=args.fps, words=words)
 
     saved_pct = round(100.0 * max(0.0, total_dur - out_dur) / max(1.0, total_dur), 2)
     gem_pct = float(sem_meta.get("approved_cut_pct", 0.0))
     gates = {
         "silence_ge_2s_free": sil_qa["remaining_silences_ge_2s"] == 0,
-        "av_sync_pass": (av_sync_dur_diff <= 0.15) and (edl_dur_diff <= 0.50),
+        "av_sync_pass": (av_sync_dur_diff <= 0.08) and (edl_dur_diff <= 0.08),
         "lufs_pass": abs(loud["lufs"] - (-14.0)) <= 1.2,
         "tp_pass": loud["tp"] <= -0.8,
         "audio_glitch_free": audio_mute_holes == 0,
