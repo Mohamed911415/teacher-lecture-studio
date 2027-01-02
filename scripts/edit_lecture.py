@@ -680,6 +680,7 @@ def _render_segment_cuda_v4(
     has_transpose_cuda: bool = True,
     pdf_warm: bool = False,
     low_vcpu: bool = False,
+    defer_chrome_bar: bool = False,
 ) -> Tuple[bool, Optional[str], bool]:
     """V4.3 Zero-Flash CUDA + Idea A Opaque Static Plate compositor:
       - NVDEC cuvid -crop + 1-pass scale_cuda(format=nv12) (fixes n8.1 semiplanar8->bgr0 crash!)
@@ -799,10 +800,15 @@ def _render_segment_cuda_v4(
         fc.append(f"[{ov_idx}:v]scale=out_color_matrix=bt709:out_range=tv,format=yuva420p,loop=loop=-1:size=1:start=0,setpts=N/{fps}/TB[ov]")
         fc.append(f"[{cur_v}][ov]overlay=0:0:format=yuv420:shortest=1[s2]")
 
-    fc.append(
-        f"[s2]drawbox=x={p_x}:y={p_y}:w='{prog_expr}':h={p_h}:color={p_col}@1.0:t=fill,"
-        f"setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709,format=yuv420p[vout]"
-    )
+    if defer_chrome_bar:
+        fc.append(
+            f"[s2]setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709,format=yuv420p[vout]"
+        )
+    else:
+        fc.append(
+            f"[s2]drawbox=x={p_x}:y={p_y}:w='{prog_expr}':h={p_h}:color={p_col}@1.0:t=fill,"
+            f"setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709,format=yuv420p[vout]"
+        )
 
     script_file = work_dir / f"fc_cuda_{seg_idx:03d}.txt"
     script_file.write_text(";\n".join(fc), encoding="utf-8")
@@ -834,6 +840,7 @@ def _render_segment_cpu_fallback(
     codec_args: List[str],
     out_pix_fmt: str,
     work_dir: pathlib.Path,
+    defer_chrome_bar: bool = False,
 ) -> float:
     cam_box = assets["cam_box"]
     tab_box = assets["tab_box"]
@@ -892,7 +899,10 @@ def _render_segment_cpu_fallback(
     cmd.extend(["-i", str(frame_png)])
     fc.append(f"[{next_idx}:v]format=yuva420p[ov]")
     fc.append(f"[{cur_v}][ov]overlay=0:0:format=yuv420:eof_action=repeat[s2]")
-    fc.append(f"[s2]drawbox=x={p_x}:y={p_y}:w='{prog_expr}':h={p_h}:color={p_col}@1.0:t=fill,format={out_pix_fmt}[vout]")
+    if defer_chrome_bar:
+        fc.append(f"[s2]format={out_pix_fmt}[vout]")
+    else:
+        fc.append(f"[s2]drawbox=x={p_x}:y={p_y}:w='{prog_expr}':h={p_h}:color={p_col}@1.0:t=fill,format={out_pix_fmt}[vout]")
     sf_path = work_dir / f"fc_cpu_{seg_idx:03d}.txt"
     sf_path.write_text(";\n".join(fc), encoding="utf-8")
     cmd.extend(["-/filter_complex", str(sf_path), "-map", "[vout]", "-t", f"{seg_out_dur:.3f}", *codec_args, "-an", str(out_mp4)])
@@ -935,6 +945,7 @@ def main() -> None:
     ap.add_argument("--keep-temp", action="store_true")
     ap.add_argument("--force-copy-cam-concat", action="store_true", help="Copy split Canon .MOVs into cam_merged.mov instead of virtual concat")
     ap.add_argument("--no-auto-face-crop", action="store_true", help="Disable YuNet face-aware camera auto-framing")
+    ap.add_argument("--defer-chrome-bar", action="store_true", help="Leave checklist/progress rail empty so smart_editorial_cut paints one continuous post-cut bar on merged lectures")
     ap.add_argument("--ccu-rate", type=float, default=float(os.environ.get("COLAB_CCU_RATE_PER_HR", "0") or 0.0), help="Colab CU/hr rate snapshot for QA history")
     args = ap.parse_args()
 
@@ -1260,14 +1271,25 @@ def main() -> None:
         body_dur = sum((s["end"] - s["start"]) / s["speed"] for s in edl)
         total_video_dur = intro_sec + body_dur + outro_sec
 
+        # Propagate detected per-part unit_title (NEVER hardcode Unit 1 across multi-unit parts!)
+        cfg_for_ov = json.loads(json.dumps(cfg))
+        ov_defs = cfg_for_ov.setdefault("defaults", {})
+        det_unit = str((tr_info or {}).get("unit_title") or "").strip()
+        neutral_label = " • ".join(p for p in (cfg.get("subject", ""), cfg.get("grade", "")) if p).strip() or args.lesson_title
+        if det_unit:
+            ov_defs["pinned_law"] = det_unit
+        elif re.search(r"\bunit\s*1\b", str(ov_defs.get("pinned_law", "")), flags=re.I) and (not det_unit):
+            ov_defs["pinned_law"] = neutral_label
+
         # 5. Render Single Punch-Out frame_ch{i}.png + pbar sprites (parallel Chrome)
         ts = time.time()
-        print(f"[5/7] Rendering V4 Punch-Out frame(s) ({len(active_chapters) if active_chapters else 1} ch, Thmanyah Serif Display)...")
+        print(f"[5/7] Rendering V4 Punch-Out frame(s) ({len(active_chapters) if active_chapters else 1} ch, unit='{ov_defs.get('pinned_law','')}', defer_bar={args.defer_chrome_bar})...")
         assets = render_assets(
-            cfg, args.lesson_title, args.lesson_meta, work / "ov",
-            tablet_only=tablet_only, pdf_warm=pdf_warm, chapters=active_chapters,
+            cfg_for_ov, args.lesson_title, args.lesson_meta, work / "ov",
+            tablet_only=tablet_only, pdf_warm=pdf_warm, chapters=(None if args.defer_chrome_bar else active_chapters),
             render_intro_outro=((intro_sec > 0 and not use_intro_video) or outro_sec > 0),
             max_workers=hw["chrome_workers"],
+            defer_chrome_bar=args.defer_chrome_bar,
         )
         timings["stage5_overlays"] = round(time.time() - ts, 2)
 
@@ -1338,6 +1360,7 @@ def main() -> None:
                     has_transpose_cuda=hw["has_transpose_cuda"],
                     pdf_warm=pdf_warm,
                     low_vcpu=(hw["cpu_count"] <= 4),
+                    defer_chrome_bar=args.defer_chrome_bar,
                 )
                 if ok:
                     with fb_lock:
@@ -1357,6 +1380,7 @@ def main() -> None:
                     tablet_only, pdf_warm, cfg.get("tablet_crop", {}), cam_crop_cfg,
                     assets, fps, sync_info["offset_start_sec"], sync_info["drift_ratio"],
                     start_cur, total_video_dur, cpu_codec_args, out_pix_fmt, work,
+                    defer_chrome_bar=args.defer_chrome_bar,
                 )
             return seg_mp4
 
