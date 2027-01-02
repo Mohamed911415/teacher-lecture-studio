@@ -5,7 +5,7 @@
 
 ---
 
-## 1. Video, CUDA & FFmpeg Traps (`V-01` .. `V-07`)
+## 1. Video, CUDA & FFmpeg Traps (`V-01` .. `V-10`)
 
 | ID | Symptom | Exact Root Cause | Verified Fix | Never-Repeat Guardrail |
 |---|---|---|---|---|
@@ -16,6 +16,9 @@
 | **V-05** | `batch 3/4` `frame_mismatch` (`4677_vs_7455`, `5950_vs_8836`) → 111s A/V drift risk | Input `-ss` + `select='between(n,...)'` on `GOP=250` MP4 & `-copyts -to` quirk on concatenated MP4 | Use `-copyts -ss {seek_s} -t {seek_dur+3s}` + `select='between(t,...)'` + per-batch `ffprobe` frame check + exact `per_seg` fallback (`-ss -i -frames:v`) (`66d9b0f`) | Always verify actual encoded frame count after every trim batch; fail loud or fall back if `|actual - expected| > 2`. |
 | **V-06** | Single trim batch took `8–9 min` on Colab 2-vCPU VM | `cpu_cmd` and `per_seg_exact` fallback used software `libx264` instead of GPU encoder | Switch both fallback paths to **CPU decode + `h264_nvenc` GPU encode** (`50×` faster); keep `libx264` only if `h264_nvenc` errors (`b268573`) | Never default any fallback encode path on Colab T4 to `libx264` — always encode via `h264_nvenc`. |
 | **V-07** | Subtle browser/iOS color shift or concat timebase mismatch & file bloat | Missing BT.709 VUI tags, mismatched timescales between CUDA/CPU batches, and uncapped `-cq 24` re-encode | Add `setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709`, `-r 25 -fps_mode cfr -video_track_timescale 90000 -color_range tv -colorspace bt709 -color_primaries bt709 -color_trc bt709`, and `-cq 27 -b:v 0 -maxrate 4M -bufsize 8M` | Always lock BT.709 TV tags + CFR `90000` timescale + `-maxrate` cap on every re-encoded batch. |
+| **V-08** | `14/23` `frame_mismatch` (`-12` dropped frames on 5 batches & severe truncation `5947_vs_8434`, `3728_vs_6691`, `2470_vs_4230`, `trim_sec=1518s`, `|v-a|=0.16s`) | Three compounding bugs: (1) `between(t, start-0.015, end-0.025)` dropped 1 frame/seg when PTS drifted `+0.02s`; (2) `-copyts -ss -t` with `h264_cuvid` mis-tracked `-t` vs unshifted keyframe PTS; (3) loose `<= 2` frame tolerance masked drift across 23 batches | Probe exact IDR keyframes via `ffprobe`, use `-noaccurate_seek -ss {idr_pts+0.005}` + frame-index `between(n, f0-idr_f, f1-idr_f-1)` + `-frames:v {exp_frames}` (`batch_size <= 20`, NO `-copyts`/`-t`, **strict `actual_f == exp_frames` 0-error check**) + single-pass `--overlay-patches-json` support | Never mix `-copyts -t` or `between(t)` epsilons with `h264_cuvid`; always snap to IDR and assert `0`-frame error per batch. |
+| **V-09** | Final batch `15` hit `-3` frames (`3567` vs `3570`) on `ORIG.mp4` while batch `0` passed `11263/11263f` | Container `format.duration` (`6383.479s` = `159,587f @ 25fps`) exceeded actual `v:0` `nb_frames` (`159,581f`, `avg_fps=24.99915`) | Probe `v:0` `nb_frames` (fallback `_count_mp4_frames`) and clamp `total_dur <= (nb_frames - 2) / fps` before building the Keep-EDL | Never trust `format.duration` alone for final batch frame counts; always clamp EDL end to `v:0 nb_frames - 2`. |
+| **V-10** | Batch `14` dropped frames (`2149` vs `2152`, `dup=0 drop=107`) right at Part 5 outro card (`6379.44s`) | Mid-stream colorspace metadata switch (`csp: bt709 -> bt470bg`) triggered FFmpeg filtergraph reinitialization, dropping frames during `select` | Add `"-reinit_filter", "0"` before `-i` on all 4 trim commands (`cuda_cmd`, `cpu_cmd`, `per_seg nvenc`, `per_seg libx264`) -> exact `2152/2152` `0`-frame-error at `20.6×` GPU speed | Always pass `-reinit_filter 0` on concatenated multi-part lecture trims so mid-stream CSP flips never reinit the filtergraph or drop frames. |
 
 ---
 
@@ -31,7 +34,7 @@
 
 ---
 
-## 3. Silence Cutting & Editorial Understanding (`S-01` .. `S-04`)
+## 3. Silence Cutting & Editorial Understanding (`S-01` .. `S-06`)
 
 | ID | Symptom | Exact Root Cause | Verified Fix | Never-Repeat Guardrail |
 |---|---|---|---|---|
@@ -39,10 +42,12 @@
 | **S-02** | `30.0s` silence (Part 4) and `13.5s` silence (Part 2) left uncut | Dumb `-36 dB` `silencedetect` reset its timer on 50ms pen taps, breaths, or chair creaks | Silero VAD (`faster_whisper.vad`) + word-level Whisper (drop `<0.25s` 0-word blips) + secondary `-32 dB` pass + hard `remaining_silences_ge_2s == 0` QA gate | Never rely solely on raw `-36 dB` `silencedetect` for teacher lectures. |
 | **S-03** | Double-padding made `min_silence=0.70s` behave like `~1.28s` | `vad_speech_pad_ms=140` + `keep_pad_sec=0.15` + `gap_tol=0.70` stacked together | Set `vad_speech_pad_ms=0` (single source of truth = `keep_pad_sec`) and `gap_tol = max(0.0, min_silence_sec - 2.0 * keep_pad_sec)` | Always calculate `gap_tol` *after* subtracting `2 × keep_pad_sec` and never double-pad inside VAD. |
 | **S-04** | Spoken teacher directives ignored (`"هنقص اللي أنا بقلبه ده"`, `"هنعيد تاني"`, `"سنعيد 34 تاني"`) | Pipeline never used LLM semantic understanding to remove editor directives/retakes | Parallel 5-min chunked Gemini semantic editorial cut (`60s` overlap, `250` words per `>=6s` seg, `15%` cap, word-boundary snap) → caught `36` real cuts (`9.8 min`) | Always run semantic editorial cut detection when `GEMINI_API_KEY` is present and verify directive excerpts in `smart_cut_report.md`. |
+| **S-05** | False positives (`#16` Q12 `focus`, `#17` Q24 `quit` synonym), leaked crew tea banter (`01:03:02`), and clipped words (`"...34 تاني"`, `"...ده، تمام!"`) | Passed 30s Whisper blobs with guessed float timestamps, lacked negative examples for Arabic vocab synonyms / MCQ sentences & positive examples for crew banter, and rotated models per chunk | Pre-split `words[]` into micro-utterances at `>=0.40s` gaps; ask Gemini for `cut_ids` (never guessed floats); snap edges to surrounding `>=0.25s` silence gaps; add negative examples (`لو شلناه وحطينا بدالها`, `screen time`) + positive crew-banter cues (`شاي/قهوة/شباب المنصة`); pin primary model + support `--cuts-json` override & `--dry-run` review | Never ask an LLM to guess cut floats inside 30s blobs; always cut by micro-utterance IDs, snap to silence gaps, and keep negative/positive prompt guards + review. |
+| **S-06** | Cut directives/tea banter leaked into `_CLEAN.srt` subtitles | `_write_remapped_srt` kept entire 30s Whisper segment strings instead of filtering kept words | Rebuild `.srt` strictly from kept `words[]` midpoints inside `[a+0.03, b-0.03]` intervals, remapped to output timeline, breaking cues on `>0.60s` gap / `>=10` words / `>=3.5s` | Never remap full 30s Whisper segments onto a cut video timeline; always rebuild `.srt` from kept `words[]`. |
 
 ---
 
-## 4. Gemini API & Whisper Traps (`G-01` .. `G-05`)
+## 4. Gemini API & Whisper Traps (`G-01` .. `G-07`)
 
 | ID | Symptom | Exact Root Cause | Verified Fix | Never-Repeat Guardrail |
 |---|---|---|---|---|
@@ -51,10 +56,11 @@
 | **G-03** | Cell 2 printed `No GEMINI_API_KEY secret set` silently | User saved key under Colab's default secret name `key1` instead of `GEMINI_API_KEY` | Explicit check + clear warning in Cell 2 (`GEMINI_API_KEY loaded: Yes/No`) | Never assume Colab Secrets are named right; always assert presence before launching long renders. |
 | **G-04** | Gemini 26 chunks took `395s` (`6.6 min`) | `max_workers=5` + `thinkingBudget=1024` + no cache on rerun | `max_workers=10`, `thinkingBudget=256`, and auto-cached `_gemini_cuts.json` (`b268573`) | Cache LLM cut results keyed by input duration so video-trim retries take `0s` for Gemini. |
 | **G-05** | Risk of Whisper timeout on 106-min `word_timestamps=True` fallback | Sequential DTW fallback takes longer than `900s` if `BatchedInferencePipeline` falls back | Raise timeout to `1800s`, keep anti-hallucination flags, and auto-cache `_vad_whisper.json` | Always cache `_vad_whisper.json` on SSD and use `timeout >= 1800s` for >90-min lectures. |
+| **G-07** | Local 4 GB GTX 1650 stalled in `float16` Whisper (`10×` slower shared-RAM spill) & missed `cublas64_12.dll` | `_run_vad_and_word_whisper` hardcoded `float16` first regardless of VRAM and didn't register `nvidia/*/bin` DLL dirs on Windows | Call `detect_hw_profile()` so GPUs with `< 8 GB VRAM` try `int8_float16` (`batch_size <= 8`) FIRST, set `HF_HOME=D:\gemini\cache\huggingface`, and register `nvidia/*/bin` via `os.add_dll_directory` + `PATH` on Windows | Always check VRAM before selecting Whisper `compute_type`; never try `float16` before `int8_float16` on `< 8 GB` GPUs. |
 
 ---
 
-## 5. Layout, Framing & Config Traps (`L-01` .. `L-04`)
+## 5. Layout, Framing & Config Traps (`L-01` .. `L-05`)
 
 | ID | Symptom | Exact Root Cause | Verified Fix | Never-Repeat Guardrail |
 |---|---|---|---|---|
@@ -62,10 +68,11 @@
 | **L-02** | `ValueError: Invalid cam crop (0,0,0x0)` crash on Part 1 V2 Portrait | Omitted `x/y/w/h` in `config.json` while `edit_lecture.py:1019` ran `_validate_crop()` *before* YuNet | Provide full-frame fallback `x:0, y:0, w:1080, h:1920` in `config.json` (and reorder `_auto_detect_cam_face_crop` before `_validate_crop`) | Always include valid fallback `x/y/w/h` in every teacher JSON config. |
 | **L-03** | Checklist pill truncated (`Expressions & Prep...`) & progress bar touched gold border | Long English chapter titles + `progress_rail.y` too close to inner bottom gold border | Keep chapter titles `<=22 chars` and place `progress_rail` `>=6px` above inner bottom line (`y=958`) | Inspect rendered `frame_ch*.png` visually before running a full batch. |
 | **L-04** | Unaligned plate cutouts / unwanted branding | Guessed pixel coordinates from prompt specs instead of generated image | Measure actual inner gold-border RGB transitions directly on the generated PNG/JPG (`r=24` for portrait); zero Mutafoq logo | Never trust prompt pixel specs; always measure the actual returned image before rendering. |
+| **L-05** | Wrong static `Unit 1: Personal Identity` header shown across Parts 3/4/5 (`Unit 3–6`), Part 5 `chapters=[]` JSON glitch, and 5× reset checklist/progress bar on merged lecture | Hardcoded unit-specific `pinned_law` in teacher `config.json`, no `responseSchema` in Gemini chapter prompt, and per-part progress bar/checklist baked before merging | Remove unit-specific `pinned_law` from `config.json` (neutral `{subject} • {grade}` fallback); enforce Gemini `responseSchema` with `unit_title` + 2 retries + lenient JSON parser; add `--defer-chrome-bar` so merged lectures can paint ONE continuous post-cut progress bar/checklist inside `smart_editorial_cut.py` | Never hardcode a unit number in a teacher-wide `config.json`; always use `responseSchema` + neutral fallback and patch/defer bars for multi-part lectures. |
 
 ---
 
-## 6. Google Colab, Drive, Auth, Bandwidth & Billing (`C-01` .. `C-08`)
+## 6. Google Colab, Drive, Auth, Bandwidth & Billing (`C-01` .. `C-10`, `G-06`, `Q-01`)
 
 | ID | Symptom | Exact Root Cause | Verified Fix | Never-Repeat Guardrail |
 |---|---|---|---|---|
@@ -79,6 +86,8 @@
 | **C-08** | Windows `git push` auth failure / secret leakage risk | Sandbox git lacks token; secrets must never enter logs/repo | Push via `gh.cmd api -X PUT`; never print `GH_TOKEN`/`GEMINI_API_KEY`/`GDRIVE_OAUTH_JSON`; keep local caches on `D:\` | Never commit `.env`/keys or write large temp files to `C:\`. |
 | **C-09** | Repeated interrupt/restart wasted more time & CCUs than letting a running process finish | Reflexively killing Colab jobs whenever a change or slow batch appears without doing restart math | Compute `remaining_time_if_kept` vs `setup + download + whisper + gemini + re-encode_if_killed` first | Never interrupt/kill a running job unless keeping it is strictly worse (deadlock, fatal crash, or `>1.5×` slower) — and keep the VM alive between retries. |
 | **C-10** | Unreviewed risky decisions shipped before catching fatal traps | Making architectural, audio, cut, or interrupt decisions solo without an adversarial check | Mandatory consultation with `v43-devils-advocate` before major decisions, interrupts, pushes, or marking deliverables complete | Always get a Devil's Advocate check BEFORE taking destructive, costly, or architectural actions. |
+| **G-06** | Colab prompts for interactive `Allow` on every new VM | `colab_batch.py` only called `google.auth.default()` with no saved personal OAuth refresh token | Add `GDRIVE_OAUTH_JSON` env/Colab Secret support in `colab_batch.py` + Cell 2/3 (`In Production` Desktop OAuth `authorized_user` JSON; explicitly rejects `service_account` with clear `C-04` error!) | For zero-click personal Gmail Drive access, publish Desktop OAuth app `In Production` and store `GDRIVE_OAUTH_JSON` in Colab Secrets — never a Service Account. |
+| **Q-01** | Loose `av_sync_pass <= 0.15s / edl <= 0.50s` passed flawed trims; no mandatory spot-watch of patched cut boundaries | Relying on numeric QA alone missed tea banter, clipped words, false positives, and wrong unit headers | Tighten post-cut gates (`|v-a| <= 0.08s`, `edl_diff <= 0.08s`, `max_batch_frame_err == 0`) AND require watching/listening to boundary clips + Unit header frames before uploading/delivering | Never deliver a master MP4 on numeric QA alone — always watch & listen to real boundary clips and inspect `.srt` for leaked cut text. |
 
 ---
 
@@ -90,6 +99,9 @@
 - [ ] Confirm `GEMINI_API_KEY` is loaded AND endpoint answers `HTTP 200` (never swallow 100% chunk failures).
 - [ ] Confirm non-destructive output naming (`*_CLEAN.mp4`) when post-processing a finished master video.
 - [ ] Confirm adaptive auto-re-scheduling monitoring loop is active (`schedule` on every wakeup until `DONE*.txt` or real crash).
-- [ ] Verify all post-run QA gates: `silence_ge_2s_free`, `av_sync_pass`, `lufs_pass`, `tp_pass`, `audio_glitch_free`, `flash_free`, `sanity_cap_pass`.
+- [ ] Confirm IDR-snapped `between(n,...)` trim (`V-08`, `actual_f == exp_frames` strict `0`-error check, NO `-copyts`/`-t`) and word-rebuilt `.srt` (`S-06`).
+- [ ] Confirm NO hardcoded unit number in teacher `config.json` (`L-05`) and `responseSchema` enabled for Gemini chapter JSON.
+- [ ] Verify all tightened post-run QA gates (`Q-01`): `silence_ge_2s_free`, `av_sync_pass` (`<=0.08s`), `lufs_pass`, `tp_pass`, `audio_glitch_free`, `flash_free`, `sanity_cap_pass`.
+- [ ] Watch & listen to real extracted boundary clips + inspect Unit header stills + grep `.srt` for leaked cut text BEFORE client delivery.
 - [ ] Before interrupting/restarting any running job, compare remaining ETA vs full restart cost (**C-09**) and consult `v43-devils-advocate` before major decisions (**C-10**).
 - [ ] Verify `0 active sessions` on Colab after completion and run a final independent agent QA audit before delivery.
