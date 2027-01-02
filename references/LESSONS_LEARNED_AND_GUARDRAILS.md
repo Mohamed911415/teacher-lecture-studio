@@ -77,6 +77,8 @@
 | **C-06** | `--only-part` downloaded `7.78 GB` Group 2 after Part 1 crashed | `if args.only_part: break` was nested inside `if rc == 0:` | Moved `if args.only_part: break` outside `if rc == 0:` (`cf326a8`) | Always break `--only-part` loops on both success AND error. |
 | **C-07** | Risk of destroying working `FULL_LECTURE.mp4` before user review | `run_smart_cut_colab.py` originally overwrote Drive MP4 in-place via `replace_existing=True` | Upload post-cut outputs as separate `*_CLEAN.mp4` & `*_CLEAN.srt` preserving the original untouched | Never overwrite a verified master MP4 in-place until the user approves the new output. |
 | **C-08** | Windows `git push` auth failure / secret leakage risk | Sandbox git lacks token; secrets must never enter logs/repo | Push via `gh.cmd api -X PUT`; never print `GH_TOKEN`/`GEMINI_API_KEY`/`GDRIVE_OAUTH_JSON`; keep local caches on `D:\` | Never commit `.env`/keys or write large temp files to `C:\`. |
+| **C-09** | Repeated interrupt/restart wasted more time & CCUs than letting a running process finish | Reflexively killing Colab jobs whenever a change or slow batch appears without doing restart math | Compute `remaining_time_if_kept` vs `setup + download + whisper + gemini + re-encode_if_killed` first | Never interrupt/kill a running job unless keeping it is strictly worse (deadlock, fatal crash, or `>1.5×` slower) — and keep the VM alive between retries. |
+| **C-10** | Unreviewed risky decisions shipped before catching fatal traps | Making architectural, audio, cut, or interrupt decisions solo without an adversarial check | Mandatory consultation with `v43-devils-advocate` before major decisions, interrupts, pushes, or marking deliverables complete | Always get a Devil's Advocate check BEFORE taking destructive, costly, or architectural actions. |
 
 ---
 
@@ -89,4 +91,5 @@
 - [ ] Confirm non-destructive output naming (`*_CLEAN.mp4`) when post-processing a finished master video.
 - [ ] Confirm adaptive auto-re-scheduling monitoring loop is active (`schedule` on every wakeup until `DONE*.txt` or real crash).
 - [ ] Verify all post-run QA gates: `silence_ge_2s_free`, `av_sync_pass`, `lufs_pass`, `tp_pass`, `audio_glitch_free`, `flash_free`, `sanity_cap_pass`.
+- [ ] Before interrupting/restarting any running job, compare remaining ETA vs full restart cost (**C-09**) and consult `v43-devils-advocate` before major decisions (**C-10**).
 - [ ] Verify `0 active sessions` on Colab after completion and run a final independent agent QA audit before delivery.
