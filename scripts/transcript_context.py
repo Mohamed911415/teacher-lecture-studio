@@ -410,13 +410,41 @@ def _dedupe_chapters(chapters: List[Dict[str, Any]], min_gap_sec: float = 45.0) 
     return kept
 
 
+def _extract_gemini_text(body: Dict[str, Any]) -> str:
+    """Safely extract non-thought text part from Gemini thinking-capable responses."""
+    parts = body["candidates"][0]["content"]["parts"]
+    for p in parts:
+        if isinstance(p, dict) and "text" in p and not p.get("thought"):
+            return str(p["text"])
+    for p in parts:
+        if isinstance(p, dict) and "text" in p:
+            return str(p["text"])
+    return ""
+
+
+def _parse_json_lenient(txt: str) -> Dict[str, Any]:
+    raw = (txt or "").strip()
+    if raw.startswith("```"):
+        raw = re.sub(r"^```[a-zA-Z]*\s*", "", raw)
+        raw = re.sub(r"\s*```$", "", raw)
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        m = re.search(r"\{.*\}", raw, flags=re.S)
+        if m:
+            return json.loads(m.group(0))
+        raise
+
+
 def _gemini_post_json(payload_bytes: bytes, api_key: str, timeout: int = 60) -> Dict[str, Any]:
     """Send generateContent via x-goog-api-key header (never puts key in URL).
-    Automatically strips thinkingConfig if an endpoint rejects it with HTTP 400."""
+    Uses live model fallback chain (gemini-flash-latest -> 3.8-flash -> 3.5-flash-lite)
+    and automatically strips thinkingConfig if an endpoint rejects it with HTTP 400."""
     headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
     urls = [
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent",
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent",
         "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent",
     ]
     if api_key.startswith("AQ."):
         urls.append("https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.5-flash-lite:generateContent")
@@ -441,7 +469,7 @@ def _gemini_post_json(payload_bytes: bytes, api_key: str, timeout: int = 60) -> 
                 last_exc = exc
                 if exc.code == 400 and body_try is payload_bytes and payload_no_think is not payload_bytes:
                     continue
-                if idx < len(urls) - 1 and exc.code in (400, 401, 403, 404, 429, 503):
+                if idx < len(urls) - 1 and exc.code in (400, 401, 403, 404, 429, 500, 503):
                     break
                 raise
     if last_exc:
@@ -476,6 +504,50 @@ def gemini_analyze_optional(
     if cur:
         chunks.append(cur)
 
+    _chapter_schema = {
+        "type": "OBJECT",
+        "properties": {
+            "unit_title": {"type": "STRING"},
+            "chapters": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "start_sec": {"type": "INTEGER"},
+                        "title": {"type": "STRING"},
+                        "pinned_law": {"type": "STRING"},
+                    },
+                    "required": ["start_sec", "title"],
+                },
+            },
+            "reels": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "start_sec": {"type": "INTEGER"},
+                        "end_sec": {"type": "INTEGER"},
+                        "hook": {"type": "STRING"},
+                    },
+                    "required": ["start_sec", "end_sec", "hook"],
+                },
+            },
+            "flags": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "time_sec": {"type": "INTEGER"},
+                        "severity": {"type": "STRING"},
+                        "reason": {"type": "STRING"},
+                    },
+                    "required": ["time_sec", "severity", "reason"],
+                },
+            },
+        },
+        "required": ["chapters"],
+    }
+
     def _process_chunk(item: tuple[int, List[Dict[str, Any]]]) -> Dict[str, Any]:
         ci, ch_segs = item
         c_start = ch_segs[0]["start"]
@@ -487,16 +559,15 @@ def gemini_analyze_optional(
             "text": (
                 f"You are reviewing chunk {ci+1}/{len(chunks)} (seconds {c_start_i}s to {c_end_i}s) "
                 f"of an Egyptian Arabic {subject} tablet lecture titled '{lesson_title}'. "
-                "Analyze the timestamped transcript and attached tablet keyframes. Return STRICT JSON only: "
-                '{"chapters":[{"start_sec":0,"title":"<=28 chars concise title","pinned_law":"..."}],'
+                "Analyze the timestamped transcript and attached tablet keyframes. Return STRICT JSON matching schema: "
+                '{"unit_title":"exact unit/topic actually taught in this chunk (<=32 chars, e.g. Unit 6 • Stories & Revision)","chapters":[{"start_sec":0,"title":"<=24 chars concise title","pinned_law":"exact unit label"}],'
                 '"reels":[{"start_sec":0,"end_sec":45,"hook":"..."}],'
                 '"flags":[{"time_sec":0,"severity":"P0|P1|P2","reason":"..."}]}. '
                 f"CRITICAL: start_sec, end_sec, and time_sec MUST be integer SECONDS copied strictly from the [t=XXXs] tags "
                 f"(between {c_start_i} and {max(c_start_i, c_end_i - 15)}). NEVER encode MM:SS as digits! "
-                "Return 3-6 sharp, exam-searchable micro-chapters per 10-minute chunk (e.g., Intro, Key Vocabulary, "
-                "Expressions & Prepositions, Synonyms & Antonyms, Prefixes & Suffixes, MCQ Exercises). "
+                "Return 3-6 sharp, exam-searchable micro-chapters per 10-minute chunk. "
                 "Keep Arabic titles in natural Arabic and English section titles in natural English — DO NOT translate! "
-                "Keep every chapter title under 28 characters and grounded in the exact transcript/keyframes.\n\n"
+                "Keep every chapter title under 24 characters so pills never truncate, and ground unit_title strictly in what the teacher actually teaches in this chunk (never guess Unit 1).\n\n"
                 f"Transcript:\n" + "\n".join(lines)
             )
         }]
@@ -507,16 +578,27 @@ def gemini_analyze_optional(
                 b64 = base64.b64encode(kf.read_bytes()).decode("ascii")
                 parts.append({"inline_data": {"mime_type": "image/jpeg", "data": b64}})
 
-        payload = json.dumps({
+        payload_obj = {
             "contents": [{"parts": parts}],
             "generationConfig": {
                 "responseMimeType": "application/json",
+                "responseSchema": _chapter_schema,
                 "temperature": 0.2,
                 "thinkingConfig": {"thinkingBudget": 0},
             },
-        }).encode("utf-8")
-        body = _gemini_post_json(payload, api_key, timeout=120)
-        return json.loads(body["candidates"][0]["content"]["parts"][0]["text"])
+        }
+        payload_bytes = json.dumps(payload_obj).encode("utf-8")
+        last_err: Optional[Exception] = None
+        for attempt in range(2):
+            try:
+                body = _gemini_post_json(payload_bytes, api_key, timeout=120)
+                return _parse_json_lenient(_extract_gemini_text(body))
+            except Exception as exc:
+                last_err = exc
+                if attempt == 0:
+                    payload_obj["generationConfig"].pop("responseSchema", None)
+                    payload_bytes = json.dumps(payload_obj).encode("utf-8")
+        raise last_err if last_err else RuntimeError("Chunk JSON parse failed")
 
     try:
         with ThreadPoolExecutor(max_workers=min(6, max(1, len(chunks)))) as ex:
@@ -524,7 +606,11 @@ def gemini_analyze_optional(
         all_chapters: List[Dict[str, Any]] = []
         all_reels: List[Dict[str, Any]] = []
         all_flags: List[Dict[str, Any]] = []
+        unit_titles: List[str] = []
         for parsed in results:
+            ut = str(parsed.get("unit_title") or "").strip()
+            if ut and ut not in unit_titles:
+                unit_titles.append(ut)
             all_chapters.extend(parsed.get("chapters", []) or [])
             all_reels.extend(parsed.get("reels", []) or [])
             all_flags.extend(parsed.get("flags", []) or [])
@@ -551,7 +637,8 @@ def gemini_analyze_optional(
             if 0.0 <= float(fl.get("time_sec", -1.0)) <= total_end + 5.0
         ]
         deduped_chapters = _dedupe_chapters(valid_chapters, min_gap_sec=35.0 if total_span < 1500.0 else 45.0)
-        return {"chapters": deduped_chapters, "reels": valid_reels[:5], "flags": valid_flags}
+        detected_unit = unit_titles[0] if unit_titles else ""
+        return {"unit_title": detected_unit, "chapters": deduped_chapters, "reels": valid_reels[:5], "flags": valid_flags}
     except Exception as exc:
         print(f"[WARN] Gemini analysis skipped (fail-open): {str(exc)[:180]}")
         return None
@@ -685,6 +772,7 @@ def analyze_segments_and_write_outputs(
     flags = scan_heuristic_flags(segments, frozen_spans=frozen_spans, sync_info=sync_info, audio_snr=audio_snr)
     reels: List[Dict[str, Any]] = []
     auto_chapters = chapters
+    detected_unit_title = ""
     gem_used = False
 
     if gemini_analyze and segments:
@@ -696,6 +784,7 @@ def analyze_segments_and_write_outputs(
         gem = gemini_analyze_optional(gem_segs, tablet_video, lesson_title, subject, out_dir / f"_{stem}_gem_kf")
         if gem:
             gem_used = True
+            detected_unit_title = str(gem.get("unit_title") or "").strip()
             if not auto_chapters and gem.get("chapters"):
                 # Shift non-zero chapter start times by intro_sec onto final output timeline
                 auto_chapters = []
@@ -735,6 +824,7 @@ def analyze_segments_and_write_outputs(
         "segments_count": len(segments),
         "flags_count": len(flags),
         "gemini_used": gem_used,
+        "unit_title": detected_unit_title,
         "chapters": auto_chapters,
         "srt": str(srt_path),
         "transcript_json": str(tr_json),
