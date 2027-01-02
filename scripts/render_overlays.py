@@ -318,6 +318,7 @@ def _render_plate_frame_html(
     tablet_only: bool,
     chapters: Optional[List[Dict[str, Any]]],
     active_chapter_idx: int,
+    defer_chrome_bar: bool = False,
 ) -> str:
     theme = cfg.get("theme", {})
     defs = cfg.get("defaults", {})
@@ -345,7 +346,7 @@ def _render_plate_frame_html(
         f'<rect x="{tab_box["x"]}" y="{tab_box["y"]}" width="{tab_box["w"]}" height="{tab_box["h"]}" '
         f'rx="{tab_box["r"]}" ry="{tab_box["r"]}" fill="#000000"/>'
     )
-    prog_hole = (
+    prog_hole = "" if defer_chrome_bar else (
         f'<rect x="{int(prog_rail["x"])}" y="{int(prog_rail["y"])}" '
         f'width="{int(prog_rail["w"])}" height="{int(prog_rail["h"])}" rx="4" ry="4" fill="#000000"/>'
     )
@@ -356,7 +357,7 @@ def _render_plate_frame_html(
             f'rx="{tab_box["r"]}" ry="{tab_box["r"]}" fill="rgba(235,220,175,0.07)"/>'
         )
 
-    if chapters:
+    if chapters and not defer_chrome_bar:
         active_title = _esc(chapters[active_chapter_idx].get("title", "")) if 0 <= active_chapter_idx < len(chapters) else ""
         mid_html = f"""
         <div style="margin-top:8px;border-top:1px solid rgba(214,194,159,0.28);padding-top:8px;">
@@ -408,7 +409,7 @@ def _render_plate_frame_html(
           {logo_html}
         </div>"""
 
-        if chapters:
+        if chapters and not defer_chrome_bar:
             max_show = 5
             start_i = max(0, min(active_chapter_idx - 2, len(chapters) - max_show))
             visible = list(enumerate(chapters))[start_i : start_i + max_show]
@@ -473,7 +474,7 @@ def _render_plate_frame_html(
             {warm_glaze}
           </svg>
           {cam_badge}
-          <div class="chk-slot">
+          {"" if defer_chrome_bar else f'''<div class="chk-slot">
             <div style="display:flex;align-items:center;justify-content:space-between;line-height:1;">
               <div style="display:flex;align-items:center;gap:9px;">
                 <span style="font-family:'Thmanyah Serif Display','Thmanyah',sans-serif;font-size:15px;font-weight:900;color:{champagne};">خريطة الحصة</span>
@@ -483,7 +484,7 @@ def _render_plate_frame_html(
               {counter_html}
             </div>
             {body_html}
-          </div>
+          </div>'''}
         </div></body></html>"""
 
     return f"""<!doctype html><html dir="rtl" lang="ar"><head><meta charset="utf-8"><style>{base_css}
@@ -541,6 +542,7 @@ def _render_fallback_frame_html(
     tablet_only: bool,
     chapters: Optional[List[Dict[str, Any]]],
     active_chapter_idx: int,
+    defer_chrome_bar: bool = False,
 ) -> str:
     """Built-in Bento fallback — ALSO outputs a Single Punch-Out transparent-cutout frame_ch{i}.png!"""
     theme = cfg.get("theme", {})
@@ -601,7 +603,7 @@ def _render_fallback_frame_html(
           {sub_div}
         </div>"""
 
-    if chapters:
+    if chapters and not defer_chrome_bar:
         lower_card = f"""
         <div style="flex:1;border-radius:18px;padding:18px;background:rgba(15,23,42,0.78);
              border:1px solid rgba(148,163,184,0.16);display:flex;flex-direction:column;justify-content:space-between;">
@@ -678,6 +680,7 @@ def render_assets(
     chrome_exe: str = "",
     render_intro_outro: bool = True,
     max_workers: Optional[int] = None,
+    defer_chrome_bar: bool = False,
 ) -> Dict[str, Any]:
     chrome_exe = chrome_exe or resolve_chrome()
     if not chrome_exe or not pathlib.Path(chrome_exe).exists():
@@ -713,10 +716,12 @@ def render_assets(
             f_html = _render_plate_frame_html(
                 cfg, plate_path, cam_box, tab_box, text_slot, prog_rail, pdf_warm,
                 lesson_title, lesson_meta, base_css, tablet_only, chapters, ch_idx,
+                defer_chrome_bar=defer_chrome_bar,
             )
         else:
             f_html = _render_fallback_frame_html(
                 cfg, cam_box, tab_box, lesson_title, lesson_meta, base_css, tablet_only, chapters, ch_idx,
+                defer_chrome_bar=defer_chrome_bar,
             )
         frame_jobs.append((ch_idx, f_html, out_dir / f"frame_ch{ch_idx}.html", out_dir / f"frame_ch{ch_idx}.png"))
 
