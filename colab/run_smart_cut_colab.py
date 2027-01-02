@@ -75,8 +75,12 @@ def main() -> None:
 
         has_gem = bool(os.environ.get("GEMINI_API_KEY", "").strip())
         print(f"[SMART-CUT-COLAB] GEMINI_API_KEY loaded: {has_gem} | dry_run={args.dry_run}", flush=True)
-        print(f"[SMART-CUT-COLAB] Downloading {in_name} ({int(src_item.get('size') or 0)/(1024*1024):.1f} MB)...", flush=True)
-        _download_drive_file(service, src_item["id"], in_mp4, size_bytes=int(src_item.get("size") or 0))
+        expected_size = int(src_item.get("size") or 0)
+        if in_mp4.exists() and expected_size > 0 and in_mp4.stat().st_size == expected_size:
+            print(f"[SMART-CUT-COLAB] Reusing cached {in_name} ({expected_size/(1024*1024):.1f} MB)!", flush=True)
+        else:
+            print(f"[SMART-CUT-COLAB] Downloading {in_name} ({expected_size/(1024*1024):.1f} MB)...", flush=True)
+            _download_drive_file(service, src_item["id"], in_mp4, size_bytes=expected_size)
 
         cmd = [
             sys.executable, "-u", str(REPO_DIR / "scripts" / "smart_editorial_cut.py"),
