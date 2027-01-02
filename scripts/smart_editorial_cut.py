@@ -493,7 +493,7 @@ def detect_semantic_cuts_gemini(
             "generationConfig": {
                 "responseMimeType": "application/json",
                 "temperature": 0.1,
-                "thinkingConfig": {"thinkingBudget": 1024},
+                "thinkingConfig": {"thinkingBudget": 256},
             },
         }
         last_err = None
@@ -513,7 +513,7 @@ def detect_semantic_cuts_gemini(
 
     raw_cuts: List[Dict[str, Any]] = []
     errors: List[str] = []
-    with ThreadPoolExecutor(max_workers=min(5, max(1, len(chunks)))) as ex:
+    with ThreadPoolExecutor(max_workers=min(10, max(1, len(chunks)))) as ex:
         for cuts_i, err_i in ex.map(_run_chunk, enumerate(chunks)):
             raw_cuts.extend(cuts_i)
             if err_i:
@@ -778,6 +778,22 @@ def _render_video_batches(
         fc_cpu = f"[0:v]select='{sel_expr}',setpts=N/{fps}/TB,{bt709_sp},format=yuv420p[vout]"
         timeout_s = max(180.0, out_dur * 6.0)
 
+        nvenc_args = [
+            "-c:v", "h264_nvenc", "-preset", "p2", "-cq", "27", "-b:v", "0",
+            "-maxrate", "4M", "-bufsize", "8M", "-bf", "2",
+            "-g", str(fps * 10), "-pix_fmt", "yuv420p", *color_flags,
+        ]
+        # Instant resume if this exact batch already exists with exact frame count!
+        if out_p.exists() and out_p.stat().st_size > 1024:
+            pre_f = _count_mp4_frames(out_p)
+            if pre_f > 0 and abs(pre_f - exp_frames) <= 2:
+                with lock:
+                    stats["cuda_ok"] += 1
+                    stats["max_batch_frame_err"] = max(stats["max_batch_frame_err"], abs(pre_f - exp_frames))
+                print(f"      [TRIM] batch {bi + 1}/{len(batches)} reused ({pre_f}/{exp_frames}f)", flush=True)
+                out_paths[bi] = out_p
+                return
+
         fb_reason = ""
         ok = False
         fc_file.write_text(fc_cuda, encoding="utf-8")
@@ -787,9 +803,7 @@ def _render_video_batches(
             "-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-c:v", "h264_cuvid",
             "-i", str(input_mp4),
             "-/filter_complex", str(fc_file), "-map", "[vout]",
-            "-c:v", "h264_nvenc", "-preset", "p2", "-cq", "27", "-b:v", "0",
-            "-maxrate", "4M", "-bufsize", "8M", "-bf", "2",
-            "-g", str(fps * 10), "-pix_fmt", "yuv420p", *color_flags, "-an", str(out_p),
+            *nvenc_args, "-an", str(out_p),
         ]
         try:
             r = run_cmd(cuda_cmd, check=False, timeout=timeout_s)
@@ -809,34 +823,42 @@ def _render_video_batches(
             fb_reason = "cuda_timeout"
 
         if not ok:
+            # FAST CPU-decode + GPU h264_nvenc encode (NO slow libx264 on 2 vCPU!)
             fc_file.write_text(fc_cpu, encoding="utf-8")
             cpu_cmd = [
                 "ffmpeg", "-y", "-hide_banner",
                 "-copyts", "-ss", f"{seek_s:.4f}", "-t", f"{seek_dur:.4f}",
                 "-i", str(input_mp4),
                 "-/filter_complex", str(fc_file), "-map", "[vout]",
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "24",
-                "-maxrate", "4M", "-bufsize", "8M",
-                "-g", str(fps * 10), "-pix_fmt", "yuv420p", *color_flags, "-an", str(out_p),
+                *nvenc_args, "-an", str(out_p),
             ]
-            run_cmd(cpu_cmd, check=True, timeout=max(240.0, out_dur * 10.0))
-            actual_f = _count_mp4_frames(out_p)
+            r2 = run_cmd(cpu_cmd, check=False, timeout=max(180.0, out_dur * 6.0))
+            actual_f = _count_mp4_frames(out_p) if (r2.returncode == 0 and out_p.exists()) else -1
             if actual_f <= 0 or abs(actual_f - exp_frames) > 2:
-                # Guaranteed exact per-segment fallback (NO -copyts, NO select -> immune to ANY PTS quirk!)
+                # Guaranteed exact per-segment fallback using CPU-decode + h264_nvenc (50x faster than libx264!)
                 seg_files = []
                 for si, s in enumerate(segs):
                     ss_i = int(s["f_start"]) / float(fps)
                     nf_i = int(s["f_end"]) - int(s["f_start"])
                     sp_i = batch_dir / f"trim_b{bi:03d}_s{si:02d}.mp4"
-                    run_cmd([
+                    rn = run_cmd([
                         "ffmpeg", "-y", "-hide_banner",
                         "-ss", f"{ss_i:.4f}", "-i", str(input_mp4),
                         "-frames:v", str(nf_i),
                         "-vf", f"setpts=N/{fps}/TB,{bt709_sp},format=yuv420p",
-                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "24",
-                        "-maxrate", "4M", "-bufsize", "8M",
-                        "-g", str(fps * 10), "-pix_fmt", "yuv420p", *color_flags, "-an", str(sp_i),
-                    ], check=True, timeout=120.0)
+                        *nvenc_args, "-an", str(sp_i),
+                    ], check=False, timeout=120.0)
+                    if rn.returncode != 0 or not sp_i.exists():
+                        # Last-resort libx264 only if NVENC actually failed
+                        run_cmd([
+                            "ffmpeg", "-y", "-hide_banner",
+                            "-ss", f"{ss_i:.4f}", "-i", str(input_mp4),
+                            "-frames:v", str(nf_i),
+                            "-vf", f"setpts=N/{fps}/TB,{bt709_sp},format=yuv420p",
+                            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
+                            "-maxrate", "4M", "-bufsize", "8M",
+                            "-g", str(fps * 10), "-pix_fmt", "yuv420p", *color_flags, "-an", str(sp_i),
+                        ], check=True, timeout=180.0)
                     seg_files.append(sp_i)
                 blist = batch_dir / f"trim_b{bi:03d}_list.txt"
                 blist.write_text("\n".join("file '" + p.as_posix().replace("'", "'\\''") + "'" for p in seg_files), encoding="utf-8")
@@ -846,14 +868,14 @@ def _render_video_batches(
                     "-c:v", "copy", "-an", str(out_p),
                 ], check=True, timeout=120.0)
                 actual_f = _count_mp4_frames(out_p)
-                fb_reason = f"{fb_reason}|per_seg_exact"
+                fb_reason = f"{fb_reason}|per_seg_nvenc"
             ferr = abs(actual_f - exp_frames) if actual_f > 0 else 999
             with lock:
                 stats["cpu_fallback"] += 1
                 stats["max_batch_frame_err"] = max(stats["max_batch_frame_err"], ferr if actual_f > 0 else 0)
                 k = fb_reason[:120] or "unknown"
                 stats["fallback_reasons"][k] = stats["fallback_reasons"].get(k, 0) + 1
-            print(f"      [TRIM] batch {bi + 1}/{len(batches)} ok (fb: {fb_reason}, {actual_f}/{exp_frames}f)", flush=True)
+            print(f"      [TRIM] batch {bi + 1}/{len(batches)} ok (nvenc-fb: {fb_reason}, {actual_f}/{exp_frames}f)", flush=True)
         out_paths[bi] = out_p
 
     with ThreadPoolExecutor(max_workers=min(max_workers, max(1, len(batches)))) as ex:
@@ -1085,12 +1107,28 @@ def main() -> None:
     words = vw["words"]
     print(f"[2/6] VAD+Whisper ready in {t_vw}s | speech_iv={len(speech_iv)} | segs={len(segments)} | words={len(words)}", flush=True)
 
-    # 3. Gemini Semantic Editorial Cuts (60s overlap, 250 words, 15% cap)
+    # 3. Gemini Semantic Editorial Cuts (60s overlap, 250 words, 15% cap, auto-cache!)
     t_g0 = time.time()
     sem_cuts: List[Dict[str, Any]] = []
     sem_meta: Dict[str, Any] = {"enabled": False, "model_used": "", "chunks": 0, "raw_cuts": 0, "approved_cuts": 0, "approved_cut_sec": 0.0, "approved_cut_pct": 0.0, "errors": []}
+    gem_cache = work / "_gemini_cuts.json"
     if not args.no_gemini:
-        sem_cuts, sem_meta = detect_semantic_cuts_gemini(segments, words, total_dur, intro_guard_sec=args.intro_guard)
+        if gem_cache.exists() and gem_cache.stat().st_size > 10:
+            try:
+                gc = json.loads(gem_cache.read_text(encoding="utf-8"))
+                if abs(float(gc.get("total_dur", 0.0)) - total_dur) <= 3.0 and gc.get("cuts"):
+                    sem_cuts = gc["cuts"]
+                    sem_meta = gc["meta"]
+                    print(f"[3/6] Reusing cached Gemini cuts ({len(sem_cuts)} approved)!", flush=True)
+            except Exception:
+                sem_cuts = []
+        if not sem_cuts:
+            sem_cuts, sem_meta = detect_semantic_cuts_gemini(segments, words, total_dur, intro_guard_sec=args.intro_guard)
+            if sem_cuts:
+                try:
+                    gem_cache.write_text(json.dumps({"total_dur": total_dur, "cuts": sem_cuts, "meta": sem_meta}, ensure_ascii=False), encoding="utf-8")
+                except Exception:
+                    pass
     t_g = round(time.time() - t_g0, 2)
     print(f"[3/6] Gemini ({sem_meta.get('model_used') or 'off'}) in {t_g}s | approved={len(sem_cuts)} ({sem_meta.get('approved_cut_sec', 0)}s = {sem_meta.get('approved_cut_pct', 0)}%) | errors={len(sem_meta.get('errors', []))}", flush=True)
 
