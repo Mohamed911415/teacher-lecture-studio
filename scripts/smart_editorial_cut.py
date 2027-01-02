@@ -334,11 +334,12 @@ print(f"OK vad={vad_backend} iv={len(speech_iv)} segs={len(segments)} words={len
 
 
 def _gemini_editorial_post(payload_dict: Dict[str, Any], api_key: str, timeout: int = 120) -> Tuple[Dict[str, Any], str]:
-    """POST to Gemini with model fallback (2.5-flash -> 2.5-flash-lite) and thinkingBudget fallback."""
+    """POST to Gemini with live model fallback (gemini-flash-latest -> 3.8-flash -> 3.5-flash-lite)."""
     headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
     models = [
-        ("gemini-2.5-flash", "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"),
-        ("gemini-2.5-flash-lite", "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-lite:generateContent"),
+        ("gemini-flash-latest", "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent"),
+        ("gemini-3.8-flash", "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent"),
+        ("gemini-3.5-flash-lite", "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"),
     ]
     payload_think = json.dumps(payload_dict).encode("utf-8")
     no_think_dict = json.loads(payload_think.decode("utf-8"))
@@ -761,8 +762,8 @@ def _render_video_batches(
     def _run_batch(bi: int, segs: List[Dict[str, Any]]) -> None:
         b_start = int(segs[0]["f_start"]) / float(fps)
         b_end = int(segs[-1]["f_end"]) / float(fps)
-        seek_s = max(0.0, b_start - 0.5)
-        seek_e = (min(total_dur + 0.5, b_end + 0.5) if total_dur > 0 else b_end + 0.5)
+        seek_s = max(0.0, b_start - 1.0)
+        seek_dur = (b_end - seek_s) + 3.0
         exp_frames = sum(int(s["f_end"]) - int(s["f_start"]) for s in segs)
         terms = [
             f"between(t\\,{(int(s['f_start']) / float(fps) + v_start_time - 0.015):.4f}\\,{(int(s['f_end']) / float(fps) + v_start_time - 0.025):.4f})"
@@ -782,7 +783,7 @@ def _render_video_batches(
         fc_file.write_text(fc_cuda, encoding="utf-8")
         cuda_cmd = [
             "ffmpeg", "-y", "-hide_banner",
-            "-copyts", "-ss", f"{seek_s:.4f}", "-to", f"{seek_e:.4f}",
+            "-copyts", "-ss", f"{seek_s:.4f}", "-t", f"{seek_dur:.4f}",
             "-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-c:v", "h264_cuvid",
             "-i", str(input_mp4),
             "-/filter_complex", str(fc_file), "-map", "[vout]",
@@ -811,7 +812,7 @@ def _render_video_batches(
             fc_file.write_text(fc_cpu, encoding="utf-8")
             cpu_cmd = [
                 "ffmpeg", "-y", "-hide_banner",
-                "-copyts", "-ss", f"{seek_s:.4f}", "-to", f"{seek_e:.4f}",
+                "-copyts", "-ss", f"{seek_s:.4f}", "-t", f"{seek_dur:.4f}",
                 "-i", str(input_mp4),
                 "-/filter_complex", str(fc_file), "-map", "[vout]",
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "24",
@@ -820,13 +821,39 @@ def _render_video_batches(
             ]
             run_cmd(cpu_cmd, check=True, timeout=max(240.0, out_dur * 10.0))
             actual_f = _count_mp4_frames(out_p)
+            if actual_f <= 0 or abs(actual_f - exp_frames) > 2:
+                # Guaranteed exact per-segment fallback (NO -copyts, NO select -> immune to ANY PTS quirk!)
+                seg_files = []
+                for si, s in enumerate(segs):
+                    ss_i = int(s["f_start"]) / float(fps)
+                    nf_i = int(s["f_end"]) - int(s["f_start"])
+                    sp_i = batch_dir / f"trim_b{bi:03d}_s{si:02d}.mp4"
+                    run_cmd([
+                        "ffmpeg", "-y", "-hide_banner",
+                        "-ss", f"{ss_i:.4f}", "-i", str(input_mp4),
+                        "-frames:v", str(nf_i),
+                        "-vf", f"setpts=N/{fps}/TB,{bt709_sp},format=yuv420p",
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "24",
+                        "-maxrate", "4M", "-bufsize", "8M",
+                        "-g", str(fps * 10), "-pix_fmt", "yuv420p", *color_flags, "-an", str(sp_i),
+                    ], check=True, timeout=120.0)
+                    seg_files.append(sp_i)
+                blist = batch_dir / f"trim_b{bi:03d}_list.txt"
+                blist.write_text("\n".join("file '" + p.as_posix().replace("'", "'\\''") + "'" for p in seg_files), encoding="utf-8")
+                run_cmd([
+                    "ffmpeg", "-y", "-hide_banner",
+                    "-f", "concat", "-safe", "0", "-i", str(blist),
+                    "-c:v", "copy", "-an", str(out_p),
+                ], check=True, timeout=120.0)
+                actual_f = _count_mp4_frames(out_p)
+                fb_reason = f"{fb_reason}|per_seg_exact"
             ferr = abs(actual_f - exp_frames) if actual_f > 0 else 999
             with lock:
                 stats["cpu_fallback"] += 1
                 stats["max_batch_frame_err"] = max(stats["max_batch_frame_err"], ferr if actual_f > 0 else 0)
                 k = fb_reason[:120] or "unknown"
                 stats["fallback_reasons"][k] = stats["fallback_reasons"].get(k, 0) + 1
-            print(f"      [TRIM] batch {bi + 1}/{len(batches)} ok (cpu-fb: {fb_reason}, {actual_f}/{exp_frames}f)", flush=True)
+            print(f"      [TRIM] batch {bi + 1}/{len(batches)} ok (fb: {fb_reason}, {actual_f}/{exp_frames}f)", flush=True)
         out_paths[bi] = out_p
 
     with ThreadPoolExecutor(max_workers=min(max_workers, max(1, len(batches)))) as ex:
@@ -1028,20 +1055,35 @@ def main() -> None:
     v_start_time, _, _ = _get_stream_start_and_durs(probe)
     print(f"[SMART-CUT] Input: {in_mp4.name} ({total_dur:.1f}s = {total_dur/60:.2f}m, v_start={v_start_time:.4f}s)", flush=True)
 
-    # 1. Extract dual WAVs
+    # 1. Extract dual WAVs (reuse if already extracted cleanly on warm VM!)
     wav48 = work / "full_48k.wav"
     wav16 = work / "full_16k.wav"
-    t_ext = _extract_dual_wavs(in_mp4, wav48, wav16)
-    print(f"[1/6] Extracted 48k+16k WAVs in {t_ext}s", flush=True)
+    if wav48.exists() and wav16.exists() and wav48.stat().st_size > 1_000_000:
+        t_ext = 0.0
+        print("[1/6] Reusing cached 48k+16k WAVs!", flush=True)
+    else:
+        t_ext = _extract_dual_wavs(in_mp4, wav48, wav16)
+        print(f"[1/6] Extracted 48k+16k WAVs in {t_ext}s", flush=True)
 
-    # 2. Silero VAD (speech_pad_ms=0!) + Word-level Whisper
+    # 2. Silero VAD (speech_pad_ms=0!) + Word-level Whisper (auto-reuse warm cache if duration matches!)
     t_vw0 = time.time()
-    vw = _run_vad_and_word_whisper(wav16, work / "_vw", vad_speech_pad_ms=0)
+    vw_cache = work / "_vw" / "_vad_whisper.json"
+    vw = None
+    if vw_cache.exists() and vw_cache.stat().st_size > 1000:
+        try:
+            cand = json.loads(vw_cache.read_text(encoding="utf-8"))
+            if cand.get("ok") and abs(float(cand.get("duration_sec", 0.0)) - total_dur) <= 3.0 and cand.get("words"):
+                vw = cand
+                print(f"[2/6] Reusing cached VAD+Whisper! speech_iv={len(vw['speech_intervals'])} segs={len(vw['segments'])} words={len(vw['words'])}", flush=True)
+        except Exception:
+            vw = None
+    if vw is None:
+        vw = _run_vad_and_word_whisper(wav16, work / "_vw", vad_speech_pad_ms=0)
     t_vw = round(time.time() - t_vw0, 2)
     speech_iv = vw["speech_intervals"]
     segments = vw["segments"]
     words = vw["words"]
-    print(f"[2/6] VAD+Whisper done in {t_vw}s | speech_iv={len(speech_iv)} | segs={len(segments)} | words={len(words)}", flush=True)
+    print(f"[2/6] VAD+Whisper ready in {t_vw}s | speech_iv={len(speech_iv)} | segs={len(segments)} | words={len(words)}", flush=True)
 
     # 3. Gemini Semantic Editorial Cuts (60s overlap, 250 words, 15% cap)
     t_g0 = time.time()
